@@ -56,6 +56,9 @@ assert.equal(updated.items.length,5);assert.equal(updated.hits,1);
 fs.appendFileSync(file,usage('main-fixture',3,now-500)+'\n');
 assert.equal((await fastSet({range:5},now)).items.length,6);
 assert.equal((await fastSet({range:5},now)).hits,1);
+const continued=await fastSet({range:5},now);
+assert.ok(continued.continued>=1);
+assert.doesNotMatch(inflateRawSync(Buffer.from(freeze(),'base64')).toString(),/main-fixture|PRIVATE_MESSAGE|REDACTED_FOLDER/);
 // A weekly reset can fall mid-day. Filter by the completion timestamp, never by midnight.
 const week=7*86400000,reset=Math.floor((now-45000)/1000)*1000+week;
 const from=reset-week;
@@ -88,6 +91,20 @@ assert.equal(patch.reused,1);assert.deepEqual(patch.rows.concat(sample.slice(-pa
 assert.deepEqual(diffRows(changed,older,12,4),{version:4,rows:changed});
 assert.deepEqual(diffRows([],older,1,5),{version:5,rows:[]});
 console.log('Unchanged and partial reports, lost revision and empty result passed.');
+// A time-range change usually shifts every display index but keeps the same requests.
+const demoRows=(a,b)=>Array.from({length:a-b},(_,i)=>[a-i,'fixture','example',90,10,5,1,1000,'masked',a-b-i,0,false,'app',null,false,'']);
+const fullRange=demoRows(500,0);
+for(const currentRange of [demoRows(504,120),demoRows(490,-40),demoRows(501,-120)]){
+ const delta=diffRows(currentRange,{version:6,rows:fullRange},6,7);
+ assert.ok(delta.segment?.length>=350,'overlap not reused');
+ const {start,offset,length}=delta.segment;
+ const applied=[...delta.rows.slice(0,offset),...fullRange.slice(start,start+length),...delta.rows.slice(offset)]
+  .map((r,i,all)=>r.map((v,j)=>j===9?all.length-i:v));
+ assert.deepEqual(applied,currentRange);
+}
+const remasked=fullRange.map(r=>r.map((v,j)=>j===2?'masked-again':v));
+assert.deepEqual(diffRows(remasked,{version:6,rows:fullRange},6,7).rows,remasked);
+console.log('Overlapping time spans and changed masks verified.');
 db.exec("update threads set creator_user_id='different' where id='agent-fixture'");
 await assert.rejects(()=>fastSet({range:5},now),/MULTI_SCOPE/);
 await assert.rejects(()=>fastSet({range:9},now),/MULTI_SCOPE/);

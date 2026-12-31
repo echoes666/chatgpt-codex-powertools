@@ -21,8 +21,8 @@ using Pt=System.Drawing.Point;
 using Timer=System.Windows.Forms.Timer;
 using Path=System.IO.Path;
 
-[assembly:System.Reflection.AssemblyVersion("1.3.1.0")]
-[assembly:System.Reflection.AssemblyFileVersion("1.3.1.0")]
+[assembly:System.Reflection.AssemblyVersion("1.4.0.0")]
+[assembly:System.Reflection.AssemblyFileVersion("1.4.0.0")]
 internal static class RuntimePath {
  public static readonly string Node=Resolve();
  static string Resolve(){
@@ -114,6 +114,9 @@ internal class Values {
 }
 internal sealed class Spot {
  public int x,y,w,h,cw,ch,leftBoundary,rightBoundary,rowY,rowH;
+ public int frameX,frameY,frameW,frameH;
+ public double corner;
+ public bool frameCovered;
  public double scale;
  public string titleKey;
  public bool light;public Color fill=Color.FromArgb(54,54,54);
@@ -179,6 +182,12 @@ internal static class Locate {
     }
     Spot spot=Layout(edgeLeft-origin.X,edgeRight-origin.X,mid-origin.Y,last.Height,scale,client.Width,client.Height);
     if(spot==null)break;
+    // The nearest container holding both the editor and the action buttons is
+    // the actual composer, including its padding and any additional lines.
+    spot.frameX=(int)Math.Round(box.Left)-origin.X;spot.frameY=(int)Math.Round(box.Top)-origin.Y;
+    spot.frameW=(int)Math.Round(box.Right)-origin.X-spot.frameX;
+    spot.frameH=(int)Math.Round(box.Bottom)-origin.Y-spot.frameY;
+    spot.corner=Math.Min(21.5,box.Height/(2*scale));
     spot.titleKey=key;
     spot.fill=parked?light:Sys.Sample(host,origin.X+spot.rightBoundary-Math.Max(2,(int)(4*scale)),origin.Y+spot.y+spot.h/2,light);
     spot.light=(spot.fill.R*3+spot.fill.G*6+spot.fill.B>=1360);results.Add(spot);break;
@@ -188,8 +197,10 @@ internal static class Locate {
   // The document title identifies the main thread, never assume the side chat is identical.
   var pick=results.OrderBy(s=>s.x).First();
   var place=new Rect(origin.X+pick.x,origin.Y+pick.y,pick.w,pick.h);
+  var frameBox=new Rect(origin.X+pick.frameX,origin.Y+pick.frameY,pick.frameW,pick.frameH);
   foreach(AutomationElement m in page.FindAll(TreeScope.Descendants,menu)){
    Rect b=m.Current.BoundingRectangle;if(!b.IsEmpty&&b.IntersectsWith(place))return null;
+   if(!b.IsEmpty&&b.IntersectsWith(frameBox))pick.frameCovered=true;
   }
   if((!parked&&(!Sys.Visible(host)||Sys.Origin(host)!=origin))||key!=Digest(page.Current.Name))return null;
   return pick;
@@ -257,22 +268,29 @@ internal sealed class Strip: NativeWindow,IDisposable {
  const int WS_CHILD=0x40000000,WS_DISABLED=0x08000000,WS_CLIPSIBLINGS=0x04000000;
  const int WS_EX_LAYERED=0x80000,WS_EX_NOACTIVATE=0x8000000,WS_EX_NOPARENTNOTIFY=4,WS_EX_TRANSPARENT=32;
  readonly IntPtr host;
- public Strip(IntPtr parent,string caption="Codex 用量条",bool hasChildren=false){
+ readonly bool passThrough;
+ public Strip(IntPtr parent,string caption="Codex 用量条",bool hasChildren=false):this(parent,caption,hasChildren,false){}
+ public Strip(IntPtr parent,string caption,bool hasChildren,bool passthrough){
+  passThrough=passthrough;
   host=parent;
   Sys.SetThreadDpiAwarenessContext(Sys.GetWindowDpiAwarenessContext(host));
   var container=host;
   if(container==IntPtr.Zero)throw new InvalidOperationException("no renderer");
   var cp=new CreateParams{Caption=caption,ClassName=null,ClassStyle=0,Parent=container,Width=1,Height=1,X=0,Y=0,
    Style=WS_CHILD|WS_CLIPSIBLINGS|(hasChildren?0x02000000:0),ExStyle=(hasChildren?0:WS_EX_NOACTIVATE)|WS_EX_NOPARENTNOTIFY|WS_EX_LAYERED};
+  if(passThrough){
+   cp.Style=WS_CHILD|WS_CLIPSIBLINGS|WS_DISABLED;
+   cp.ExStyle=WS_EX_NOACTIVATE|WS_EX_TRANSPARENT|WS_EX_NOPARENTNOTIFY|0x00200000;
+  }
   CreateHandle(cp);
   if(!Sys.IsChild(host,Handle)||Sys.GetParent(Handle)!=container){Dispose();throw new InvalidOperationException("child");}
-  if(!Sys.SetLayeredWindowAttributes(Handle,0,255,2))throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+  if(!passThrough&&!Sys.SetLayeredWindowAttributes(Handle,0,255,2))throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
  }
  protected override void WndProc(ref Message m){
   if(m.Msg==0xf&&opaque!=null){
    base.WndProc(ref m);PaintBar();return;
   }
-  if(m.Msg==0x84){m.Result=new IntPtr(1);return;}
+  if(m.Msg==0x84){m.Result=new IntPtr(passThrough?-1:1);return;}
   if(m.Msg==0x201){long xy=m.LParam.ToInt64();if(Tap!=null)Tap((int)(xy&0xffff),(int)((xy>>16)&0xffff));return;}
   if(m.Msg==0x21){m.Result=new IntPtr(3);return;}
   if(m.Msg==0x14){m.Result=new IntPtr(1);return;}
@@ -328,6 +346,7 @@ internal sealed class BarApp : IDisposable {
  readonly EventWaitHandle quit;
  readonly Timer ticker=new Timer{Interval=58};
  readonly PanelHost panels;
+ readonly BeamHost beam;
  readonly Sidebar sidebar;
  Color navFill=Color.FromArgb(32,32,32);
  readonly ManualResetEvent stop=new ManualResetEvent(false);
@@ -341,7 +360,7 @@ internal sealed class BarApp : IDisposable {
  public int exit=0;
  public BarApp(IntPtr h){
   quit=new EventWaitHandle(false,EventResetMode.ManualReset,@"Local\CodexMeterBar_Inline_1_stop");
-  host=h;panels=new PanelHost(h);sidebar=new Sidebar(h);Sys.GetWindowThreadProcessId(h,out pid);
+  host=h;panels=new PanelHost(h);beam=new BeamHost(h);sidebar=new Sidebar(h);Sys.GetWindowThreadProcessId(h,out pid);
   Sys.SetThreadDpiAwarenessContext(Sys.GetWindowDpiAwarenessContext(host));
   watch=new Thread(MainRead){Name="Codex usage layout",IsBackground=true};
   watch.SetApartmentState(ApartmentState.MTA);watch.Start();
@@ -362,7 +381,7 @@ internal sealed class BarApp : IDisposable {
       var s=Locate.Run(host,light,false);p.spot=s;
       if(s!=null){
        light=s.fill;p.status="unmatched";
-       bool needAgents=panels.WantsDetails; if(s.titleKey!=lastKey||latest==null||time.ElapsedMilliseconds-lastAt>=1850||(needAgents&&!hadAgents)){
+       bool needAgents=panels.WantsDetails; if(s.titleKey!=lastKey||latest==null||time.ElapsedMilliseconds-lastAt>=1050||(needAgents&&!hadAgents)){
         if(lastKey!=null&&lastKey!=s.titleKey)frame=new Packet{status="changing"};
         if(worker==null)worker=new Reader();
         latest=worker.ReadMode(s.titleKey,needAgents);hadAgents=needAgents;lastKey=s.titleKey;lastAt=time.ElapsedMilliseconds;
@@ -378,7 +397,7 @@ internal sealed class BarApp : IDisposable {
     }
     p.arrived=time.ElapsedMilliseconds;frame=p;
     if(!Sys.Visible(host)){navPosted=false;warmTicks=0;}
-    if(stop.WaitOne(Sys.Visible(host)?(warmTicks++<3?175:540):850))break;
+    if(stop.WaitOne(Sys.Visible(host)?(warmTicks++<3?175:latest!=null&&latest.busy&&Sys.GetForegroundWindow()==host?285:540):850))break;
    }
   }finally{if(worker!=null)worker.Dispose();}
  }
@@ -391,12 +410,12 @@ internal sealed class BarApp : IDisposable {
    {
     bool dashboard=false;
     try{dashboard=sidebar.Tick(p!=null&&now-p.arrived<6000?p.nav:null);}catch{sidebar.Hide();}
-    if(dashboard||sidebar.Reserved){if(bar!=null)bar.Hide();panels.Dismiss();displayed=null;return;}
+    if(dashboard||sidebar.Reserved){if(bar!=null)bar.Hide();beam.Hide();panels.Dismiss();displayed=null;return;}
    }
    Sys.Box client;
 
    if(!PanelPrefs.Live.enabled||p==null||p.status!="ready"||now-p.arrived>5000||(!Sys.Visible(host)||!Sys.GetClientRect(host,out client)||client.Width!=p.spot.cw||client.Height!=p.spot.ch)){
-    if(bar!=null)bar.Hide();panels.Dismiss();displayed=null;return;
+    if(bar!=null)bar.Hide();beam.Hide();panels.Dismiss();displayed=null;return;
    }
    bool redraw=barPrefs!=PanelPrefs.Version;
    if(!Object.ReferenceEquals(p,displayed)||redraw){
@@ -406,18 +425,18 @@ internal sealed class BarApp : IDisposable {
     }
     if(redraw||displayed==null||!s.Same(displayed.spot)||!Object.ReferenceEquals(displayed.data,d)||!Sys.IsWindowVisible(bar.Handle)){
      barPrefs=PanelPrefs.Version;
-     using(var b=Rich.Toolbar(s,d))if(!bar.Display(s,b)){bar.Hide();panels.Dismiss();return;}
+     using(var b=Rich.Toolbar(s,d))if(!bar.Display(s,b)){bar.Hide();beam.Hide();panels.Dismiss();return;}
     }
     displayed=p;
    }
-   if(bar!=null)bar.SetLight(p.spot,p.data.busy&&PanelPrefs.Live.motion&&PanelPrefs.Live.showActivity&&Sys.GetForegroundWindow()==host);
+   if(bar!=null)bar.SetLight(p.spot,beam.Tick(p.spot,p.data.busy,!sidebar.ProtectPopup&&!p.spot.frameCovered,bar.Handle));
    if(sidebar.ProtectPopup)panels.Dismiss();else panels.Tick(p.spot,p.data);
   }catch{
-   if(bar!=null)bar.Hide();panels.Dismiss();displayed=null;
+   if(bar!=null)bar.Hide();beam.Hide();panels.Dismiss();displayed=null;
   }
  }
  public void Dispose(){
-  ticker.Stop();ticker.Dispose();quit.Dispose();stop.Set();sidebar.Dispose();panels.Dispose();if(bar!=null)bar.Dispose();
+  ticker.Stop();ticker.Dispose();quit.Dispose();stop.Set();beam.Dispose();sidebar.Dispose();panels.Dispose();if(bar!=null)bar.Dispose();
   if(watch.Join(2000))stop.Dispose();
  }
 }

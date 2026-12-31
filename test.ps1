@@ -40,6 +40,13 @@ try{
   if(!$proc.WaitForExit(46000)){throw 'Popup test timed out.'}
   Get-Content -LiteralPath "$dir\check.txt" -Encoding utf8
   if($proc.ExitCode){throw 'Popup test failed.'}
+  $beam=Join-Path $dir 'BeamSpec.exe'
+  & "$fx\csc.exe" /nologo /codepage:65001 /utf8output /target:winexe /platform:x64 /optimize+ "/win32manifest:$PSScriptRoot\src\inline.manifest" /reference:System.Drawing.dll /reference:System.Windows.Forms.dll "/reference:$dir\Microsoft.Web.WebView2.Core.dll" "/out:$beam" "$tests\BeamSpec.cs"
+  if($LASTEXITCODE){throw 'Beam test compilation failed.'}
+  $effect=Start-Process -FilePath $beam -WorkingDirectory $dir -WindowStyle Hidden -PassThru
+  if(!$effect.WaitForExit(48000)){throw 'Beam test timed out.'}
+  Get-Content -LiteralPath "$dir\beam-test.txt" -Encoding utf8
+  if($effect.ExitCode){throw 'Beam test failed.'}
  }
 }finally{
  $env:CODEX_HOME=$oldHome

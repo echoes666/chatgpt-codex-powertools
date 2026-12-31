@@ -29,9 +29,11 @@ export function currentWeek(now=Date.now()){
    if(!file||file.endsWith('.zst'))continue;
    fd=openSync(file,'r');
    const size=fstatSync(fd).size,base=Math.max(0,size-524288);
-   const bytes=Buffer.allocUnsafe(size-base);
-   const n=readSync(fd,bytes,0,bytes.length,base);
-   let end=bytes.lastIndexOf(10,n-1);
+   const chunk=Buffer.allocUnsafe(size-base);
+   const n=readSync(fd,chunk,0,chunk.length,base);
+   if(!n)continue;
+   const bytes=chunk.subarray(0,n);
+   let end=bytes.lastIndexOf(10);
    while(end>=0){
     const prev=end>0?bytes.lastIndexOf(10,end-1):-1,begin=prev+1;
     if(prev<0&&base>0)break;
@@ -43,12 +45,14 @@ export function currentWeek(now=Date.now()){
     let rec;try{rec=JSON.parse(buf.toString('utf8'))}catch{continue}
     const t=Date.parse(rec.timestamp),rl=rec.payload?.rate_limits;
     if(rec.type!=='event_msg'||rec.payload?.type!=='token_count'||rl?.limit_id!=='codex'||!Number.isFinite(t)||t>now||t<at)continue;
+    let found=false;
     for(const bucket of [rl.primary,rl.secondary]){
      if(bucket?.window_minutes!==10080||!Number.isSafeInteger(bucket.resets_at))continue;
      const until=bucket.resets_at*1000;
      if(!Number.isSafeInteger(until)||until<=now||until-WEEK>t)continue;
-     resetAt=t===at&&until!==resetAt?0:until;at=t;
+     resetAt=t===at&&until!==resetAt?0:until;at=t;found=true;
     }
+    if(found)break;
    }
   }catch{}finally{if(fd!=null)closeSync(fd)}
  }

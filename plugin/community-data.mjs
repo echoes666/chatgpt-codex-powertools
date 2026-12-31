@@ -71,11 +71,29 @@ export function diffRows(rows,base,baseVersion,version){
   for(let i=0;i<a.length;i++)if(a[i]!==b[i])break outer;
   reused++;
  }
- return reused?{version,baseVersion,reused,rows:rows.slice(0,rows.length-reused)}:{version,rows};
+ if(reused)return {version,baseVersion,reused,rows:rows.slice(0,rows.length-reused)};
+ // Both sides are ordered by completion time. A different lower bound shifts
+ // row numbers. Verify every other field before reusing a contiguous range.
+ const old=base.rows;
+ let i=0,j=0,run=0,length=0,offset=0,start=0;
+ while(i<rows.length&&j<old.length){
+  const a=rows[i],b=old[j];
+  if(a[0]>b[0]){i++;run=0;continue}
+  if(b[0]>a[0]){j++;run=0;continue}
+  let match=a.length===16&&b.length===16&&a[9]===rows.length-i&&b[9]===old.length-j;
+  for(let k=0;match&&k<16;k++)if(k!==9&&a[k]!==b[k])match=false;
+  if(match){
+   run++;
+   if(run>length){length=run;offset=i-run+1;start=j-run+1}
+  }else run=0;
+  i++;j++;
+ }
+ if(length>=64)return {version,baseVersion,segment:{start,offset,length},rows:rows.slice(0,offset).concat(rows.slice(offset+length))};
+ return {version,rows};
 }
 if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href){
  const rl=createInterface({input:process.stdin,crlfDelay:Infinity});
- let base=null,seq=0;
+ let base=null,seq=0,lastSnapshot=0,lastSize=0;
  for await(const line of rl){
   if(line==='quit')break;
   if(line.startsWith('@memory:')){adopt(line.slice(8));continue}
@@ -97,7 +115,13 @@ if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href){
     Object.assign(reply,patch);
    }
    process.stdout.write(JSON.stringify(reply)+'\n');
-   if(args.keepMemory&&range!==0&&data.scanned>0){const z=freeze();if(z)process.stdout.write('@memory:'+z+'\n')}
+   // A snapshot only accelerates reopening. Don't block a second selection
+   // behind compression on every change to a currently active conversation.
+   if(args.keepMemory&&range!==0&&data.scanned>0&&
+     (Date.now()-lastSnapshot>20000||data.items.length>lastSize*1.25)){
+    const z=freeze();if(z)process.stdout.write('@memory:'+z+'\n');
+    lastSnapshot=Date.now();lastSize=data.items.length;
+   }
   }catch(err){process.stdout.write(JSON.stringify({type:'error',reason:err.message==='MULTI_SCOPE'?'检测到多个独立档案，已停止汇总。':err.message==='NO_WEEK'?'尚无有效的本次周期记录。有新的用量记录后请刷新。':'暂时未读到可用的本地记录。'})+'\n')}
  }
 }

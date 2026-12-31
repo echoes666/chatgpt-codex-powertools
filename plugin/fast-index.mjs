@@ -12,6 +12,22 @@ const MaxBytes=5*1024*1024,MaxRows=80000,MaxDecoded=24*1024*1024;
 const sig=x=>createHash('sha256').update(x).digest('hex');
 const model=x=>typeof x==='string'&&/^[a-zA-Z0-9._ -]{1,72}$/.test(x)?x:'';
 let memo=new Map();
+// Short-lived incremental parser states for files that are still being
+// appended. These never enter freeze(), a browser message or a disk cache.
+const cursors=new Map();
+let cursorRows=0;
+function remember(job,state){
+ const key=job.path,old=cursors.get(key);
+ if(old){cursorRows-=old.weight;cursors.delete(key)}
+ if(!state||state.broken||state.compressed)return;
+ const weight=state.events.length+(state.issues?.length||0)+(state.stats?.tools?.length||0);
+ if(weight>18000)return;
+ cursors.set(key,{weight,state});cursorRows+=weight;
+ while(cursors.size>36||cursorRows>44000){
+  const first=cursors.keys().next().value;
+  cursorRows-=cursors.get(first).weight;cursors.delete(first);
+ }
+}
 const safeStat=(path,id,s)=>sig([id,path,s.dev,s.ino,s.size,s.birthtimeMs,s.mtimeMs,s.ctimeMs].join('\0'));
 export function adopt(text){
  try{
@@ -46,7 +62,8 @@ function scan(jobs,now){
   return jobs.map(job=>{
    try{
     const {path,id,key}=job;
-    const state=readFileEvents(path,id,new Map());
+    const previous=cursors.get(path)?.state;
+    const state=readFileEvents(path,id,previous?new Map([[path,previous]]):new Map());
     const rows=rowsFrom(state,now);
     const times=rows.length?queryStarts(db,id,rows[0].at-900000,rows.at(-1).at):[];
     const rates=new Map(getSamples(rows,times).map(s=>[s.at,s]));
@@ -59,7 +76,7 @@ function scan(jobs,now){
     // Timing records can land slightly later than usage. Do not freeze a live request.
     const stable=key===safeStat(path,id,after)&&state.offset===after.size&&!state.broken&&
       !state.events.some(x=>x.at>now-30000)&&!state.issues?.some(x=>x.at>now);
-    return {key,entries,stable,broken:state.broken};
+    return {key,entries,stable,broken:state.broken,cursor:!stable&&!state.broken&&state.events.length<=18000?state:null};
    }catch{return {key:job.key,missing:true}}
   });
  }finally{db?.close()}
@@ -78,7 +95,7 @@ export async function fastSet(opt={},now=Date.now(),progress=()=>{}){
  const {from,to,resetAt}=period(range,now),key=range===0?opt.key:'';
  // Recheck scope and canonical paths on every open, even if an in-memory index exists.
  const files=filesFor(range,key,now,from,to),seen=new Set(),entries=new Map(),origins=new Map(),pending=[],next=new Map(),items=[];
- const ready=new Map();let missing=0,empty=0,broken=0,totalBytes=0,hits=0,retained=0;
+ const ready=new Map(),active=[];let missing=0,empty=0,broken=0,totalBytes=0,hits=0,retained=0;
  for(let i=0;i<files.length;i++){
   const f=files[i];
   try{
@@ -91,7 +108,12 @@ export async function fastSet(opt={},now=Date.now(),progress=()=>{}){
    origins.set(slot,{thread:f.id,project:f.cwd?'项目 '+sig(f.cwd.toLowerCase()).slice(0,6).toUpperCase():'未归属项目',folder:name&&!/[@\\/:\x00-\x1f]/.test(name)?name.slice(0,58):''});
    const old=memo.get(fingerprint);
    if(old){ready.set(fingerprint,{key:fingerprint,entries:old,stable:true});hits++}
-   else{pending.push({path,id:f.id,key:fingerprint,bytes:stat.size});totalBytes+=stat.size}
+   else{
+    const job={path,id:f.id,key:fingerprint,bytes:stat.size};
+    const previous=cursors.get(path)?.state;
+    if(previous&&previous.id===f.id&&previous.ino===stat.ino&&previous.lastSize<=stat.size)active.push(job);
+    else{pending.push(job);totalBytes+=stat.size}
+   }
   }catch{missing++}
  }
  const lanes=(totalBytes>104857600&&pending.length>=8)?Math.max(1,Math.min(4,Math.floor(availableParallelism()/3))):1;
@@ -99,14 +121,15 @@ export async function fastSet(opt={},now=Date.now(),progress=()=>{}){
  for(const job of pending.sort((a,b)=>b.bytes-a.bytes)){
   pools.sort((a,b)=>a.bytes-b.bytes);pools[0].jobs.push(job);pools[0].bytes+=job.bytes;
  }
- let count=files.length-pending.length;
- if(pending.length)progress({progress:count,of:files.length});
+ if(active.length)pools.push({local:true,jobs:active});
+ let count=files.length-pending.length-active.length;
+ if(pending.length||active.length)progress({progress:count,of:files.length});
  await Promise.all(pools.map(async group=>{
   const jobs=group.jobs;if(!jobs.length)return;
   let results;
-  if(lanes===1)results=scan(jobs,now);
+  if(lanes===1||group.local)results=scan(jobs,now);
   else try{results=await pool(jobs,now)}catch{results=scan(jobs,now)}
-  for(const row of results)ready.set(row.key,row);
+  results.forEach((row,i)=>{remember(jobs[i],row.cursor);ready.set(row.key,row)});
   count+=jobs.length;progress({progress:count,of:files.length});
  }));
  for(const [fileKey,ctx] of entries){
@@ -123,6 +146,15 @@ export async function fastSet(opt={},now=Date.now(),progress=()=>{}){
   }
  }
  items.sort((a,b)=>b.at-a.at);
- if(range!==0)memo=next;
- return {range,key,now,from,to,resetAt,missing,broken,empty,items,origins,hits,scanned:pending.length,lanes};
+ if(range!==0){
+  // Keep recently verified older rows when narrowing the window. They can only
+  // be reused after another account, canonical-path and file-fingerprint check.
+  for(const [hash,rows] of memo){
+   if(next.size>=2000||retained>=MaxRows)break;
+   if(next.has(hash)||retained+rows.length>MaxRows)continue;
+   next.set(hash,rows);retained+=rows.length;
+  }
+  memo=next;
+ }
+ return {range,key,now,from,to,resetAt,missing,broken,empty,items,origins,hits,scanned:pending.length+active.length,continued:active.length,lanes};
 }

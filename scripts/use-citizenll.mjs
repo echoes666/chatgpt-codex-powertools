@@ -18,7 +18,7 @@ function replaceSection(start,end,value){
  if(a<0||b<0||b-a>13000)throw Error('cannot find section '+start+' '+a+' '+b);
  s=s.slice(0,a)+value+s.slice(b);
 }
-const prefs={enabled:true,systemFont:false,motion:true,speed:true,icons:false,mono:false,subagentTelemetry:true,tokenUnit:"auto",compact:false,theme:"system",days:1,interval:30,estimate:true,cli:true,mask:true,diagnostics:false,sidebar:true,showActivity:true,activityColor:"blue",defaultPage:"today",includeChildren:true};
+const prefs={enabled:true,systemFont:false,motion:true,speed:true,icons:false,mono:false,subagentTelemetry:true,tokenUnit:"auto",compact:false,theme:"system",days:1,interval:30,estimate:true,cli:true,mask:true,diagnostics:false,sidebar:true,showActivity:true,activityColor:"gemini",beamSpeed:100,beamThickness:100,defaultPage:"today",includeChildren:true};
 const groups=[
  ["general","常规与外观","enabled","启用 Powertools","控制输入框指标，保留侧栏入口。"],
  ["general","常规与外观","theme","面板外观","跟随桌面应用，或选择浅色、深色。",[["system","跟随应用"],["light","浅色"],["dark","深色"]]],
@@ -27,8 +27,10 @@ const groups=[
  ["general","常规与外观","defaultPage","默认时间范围","下次打开概览时生效。",[["current","当前对话"],["weeklyQuota","本次周期"],["today","今天"],["24h","最近 24 小时"],["7d","近 7 天"],["week","本周"],["month","本月"],["30d","最近 30 天"]]],
  ["beams","动效与侧栏","motion","界面动效","标签切换、指示器和悬停反馈。"],
  ["beams","动效与侧栏","sidebar","显示侧栏入口名称","关闭后只显示调节图标。"],
- ["beams","动效与侧栏","showActivity","工作时输入框流光","当前会话运行时，在用量条下方显示动态细线。"],
- ["beams","动效与侧栏","activityColor","流光配色","只影响运行中的状态线。",[["blue","主题蓝"],["aurora","极光"],["purple","霓虹"],["rainbow","炫彩"]]],
+ ["beams","动效与侧栏","showActivity","工作时输入框流光","生成回复时，流光沿输入框的圆角边缘移动。"],
+ ["beams","动效与侧栏","activityColor","流光配色","选择光带的渐变色。",[["gemini","原版渐变"],["blue","主题蓝"],["aurora","极光"],["purple","霓虹"],["rainbow","炫彩"]]],
+ ["beams","动效与侧栏","beamSpeed","流光速度","100% 时每 2.8 秒环绕一圈。",[25,50,75,100,125,150,175,200].map(n=>[n,n+"%"])],
+ ["beams","动效与侧栏","beamThickness","流光粗细","同步调整边缘线条和光晕宽度。",[25,50,75,100,125,150,175,200].map(n=>[n,n+"%"])],
  ["features","统计与增强","cli","合并统计 Codex CLI 用量","在概览和事件中加入同一档案的命令行请求。"],
  ["features","统计与增强","includeChildren","合并统计子任务","按独立请求去重，在来源中可单独筛选。"],
  ["features","统计与增强","tokenUnit","Token 计数单位","概览和工具栏的计数单位。",[["auto","K / M / B"],["zh","万 / 亿"],["exact","面板精确数值"]]],

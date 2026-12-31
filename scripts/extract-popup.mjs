@@ -19,3 +19,16 @@ mkdirSync(target,{recursive:true});
 writeFileSync(join(target,'stats.js'),notice+wrap+glue+'\n'+helpers.join('\n')+'\n'+component+'\n'+end+'\n})();\n');
 writeFileSync(join(target,'stats.css'),notice+lines(1059,1068)+'\n'+lines(1077,1077)+'\n'+lines(1105,1127)+'\n');
 console.log('AGY SessionStatsDetails sha256',sha(component));
+
+// Keep the verified WebGL fragment and vertex shaders, easing, palettes and SVG
+// fallback. A click-through child cannot acquire keyboard focus. Its owner sends
+// visibility changes and the renderer uses its own document visibility.
+const beam=lines(10235,10860);
+if(!beam.includes('function ComposerWorkingBeam(')||!beam.includes('function initBeamGl(')||
+   !beam.includes('const BEAM_FRAG_SRC')||!beam.includes('const isFocused = () => document.hasFocus?.() !== false;'))throw Error('Unsupported beam source');
+const host=readFileSync(new URL('beam-host.js',import.meta.url),'utf8');
+const adapted=beam.replace('const isFocused = () => document.hasFocus?.() !== false;','const isFocused = () => !document.hidden;')
+ .replace('Math.min(2, Math.max(1, globalThis.devicePixelRatio || 1))','Math.min(4, Math.max(.5, state?.scale || globalThis.devicePixelRatio || 1))');
+writeFileSync(join(target,'beam.css'),notice+lines(960,965)+'\n');
+writeFileSync(join(target,'beam.js'),notice+wrap+'\n'+adapted+'\n'+host+'\n})();\n');
+console.log('AGY perimeter shader sha256',sha(lines(10269,10419)));

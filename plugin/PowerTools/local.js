@@ -185,6 +185,18 @@ async function read(msg){
  if(msg.type==='data'){
   const old=data;
   let same=false;
+  if(msg.segment){
+   const {start,offset,length}=msg.segment;
+   if(old?.version!==msg.baseVersion||![start,offset,length].every(n=>Number.isSafeInteger(n)&&n>=0)||
+      start+length>old.rows.length||offset>msg.rows.length||msg.reused){load(true,true);return}
+   const rows=msg.rows.slice(0,offset),count=msg.rows.length+length;
+   for(let i=0;i<length;i++){
+    const prior=old.rows[start+i],number=count-offset-i;
+    if(prior[9]===number)rows.push(prior);
+    else{const row=prior.slice();row[9]=number;rows.push(row)}
+   }
+   msg.rows=rows.concat(msg.rows.slice(offset));
+  }
   if(msg.reused){
    if(old?.version!==msg.baseVersion||msg.reused>old.rows.length||msg.reused<1){load(true,true);return}
    same=!msg.rows.length&&msg.reused===old.rows.length&&old.preset===msg.preset&&old.current===msg.current&&old.rangeId===msg.rangeId&&old.eventPage===msg.eventPage&&old.from===msg.from&&old.days===msg.days&&JSON.stringify(old.errors)===JSON.stringify(msg.errors);

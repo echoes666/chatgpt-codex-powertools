@@ -20,10 +20,11 @@ internal class PanelPrefs {
  public string tokenUnit{get;set;} public bool compact{get;set;} public string theme{get;set;} public int days{get;set;} public int interval{get;set;}
  public bool estimate{get;set;} public bool cli{get;set;} public bool mask{get;set;} public bool diagnostics{get;set;}
  public bool sidebar{get;set;} public bool showActivity{get;set;} public string activityColor{get;set;}
+ public int beamSpeed{get;set;} public int beamThickness{get;set;}
  public string defaultPage{get;set;} public bool includeChildren{get;set;}
  public PanelPrefs(){
   enabled=motion=speed=subagentTelemetry=estimate=cli=mask=sidebar=showActivity=includeChildren=true;
-  tokenUnit="auto";activityColor="blue";theme="system";days=1;interval=30;defaultPage="today";
+  tokenUnit="auto";activityColor="gemini";beamSpeed=beamThickness=100;theme="system";days=1;interval=30;defaultPage="today";
  }
  public static readonly string Root=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"Programs","CodexTokenMeter");
  public static readonly string Target=Path.Combine(Root,"community-display.json");
@@ -33,7 +34,8 @@ internal class PanelPrefs {
  public bool Valid(){
   return new[]{1,2,7,30}.Contains(days)&&new[]{0,15,30,60}.Contains(interval)&&Presets.Contains(defaultPage)&&
    new[]{"auto","exact","zh"}.Contains(tokenUnit)&&new[]{"system","dark","light"}.Contains(theme)&&
-   new[]{"blue","purple","aurora","rainbow"}.Contains(activityColor);
+   new[]{"gemini","blue","purple","aurora","rainbow"}.Contains(activityColor)&&
+   beamSpeed>=25&&beamSpeed<=200&&beamThickness>=25&&beamThickness<=200;
  }
  public static PanelPrefs Load(){
   try{if(File.Exists(Target)&&new FileInfo(Target).Length<8192){var cfg=new JavaScriptSerializer().Deserialize<PanelPrefs>(File.ReadAllText(Target));if(cfg!=null&&cfg.Valid())return cfg;}}catch{}
@@ -107,6 +109,9 @@ internal sealed class CommunityPage:IDisposable {
  const string origin="https://powertools.local.invalid/";
  readonly string start;
  readonly bool stats;
+ readonly bool beam;
+ BeamSurface composited;
+ public string BeamKind{get;private set;}
  public int StatsHeight{get;private set;}
  public double StatsScale{get;private set;}
  public bool SessionPainted{get;private set;}
@@ -147,13 +152,14 @@ internal sealed class CommunityPage:IDisposable {
  public bool IsReady{get{return ready;}}
  readonly long born=DateTime.UtcNow.Ticks;
  public CommunityPage(IntPtr parent,Spot bounds,string titleKey,bool isolated=false):this(parent,bounds,titleKey,isolated,false){}
- public CommunityPage(IntPtr parent,Spot bounds,string titleKey,bool isolated,bool isStats){
-  stats=isStats;start=origin+(stats?"stats.html":"index.html");
+ public CommunityPage(IntPtr parent,Spot bounds,string titleKey,bool isolated,bool isStats):this(parent,bounds,titleKey,isolated,isStats,false){}
+ public CommunityPage(IntPtr parent,Spot bounds,string titleKey,bool isolated,bool isStats,bool isBeam){
+  beam=isBeam;stats=isStats;start=origin+(beam?"beam.html":stats?"stats.html":"index.html");
   owner=parent;area=bounds;key=titleKey??"";test=isolated;
   var tid=dispatch.Handle;
   if(SynchronizationContext.Current==null)SynchronizationContext.SetSynchronizationContext(new WindowsFormsSynchronizationContext());
-  surface=new Strip(owner,stats?"Powertools · 会话统计":"Powertools · 社区面板",true);
-  if(test||stats){
+  surface=new Strip(owner,beam?"Powertools · 输入框流光":stats?"Powertools · 会话统计":"Powertools · 社区面板",true,beam);
+  if(test||stats||beam){
    Sys.SetWindowPos(surface.Handle,IntPtr.Zero,test?0:area.x,test?0:area.y,area.w,area.h,0x10|(test?0x40u:0u)|0x200);
   }else{
    using(var b=new Bitmap(area.w,area.h))using(var g=Graphics.FromImage(b)){
@@ -162,7 +168,7 @@ internal sealed class CommunityPage:IDisposable {
     if(!surface.Display(area,b))throw new InvalidOperationException("panel rectangle");
    }
   }
-  if(!stats){
+  if(!stats&&!beam){
    var cfg=test?new PanelPrefs():PanelPrefs.Live;
    firstQuery=QueryText(new WebCommand{preset=cfg.defaultPage,days=cfg.days,mask=cfg.mask,estimate=cfg.estimate,cli=cfg.cli,children=cfg.includeChildren});
    try{Read(firstQuery);}catch{firstQuery=null;}
@@ -183,8 +189,10 @@ internal sealed class CommunityPage:IDisposable {
    var cache=test?Path.Combine(Directory.GetCurrentDirectory(),"qa-webview"):Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"CodexTokenMeter","PanelRuntime");
    env=await CoreWebView2Environment.CreateAsync(null,cache,options);if(disposed)return;
    var opts=env.CreateCoreWebView2ControllerOptions();opts.ProfileName="Powertools";opts.IsInPrivateModeEnabled=true;
-   opts.DefaultBackgroundColor=area.light?Color.White:Color.FromArgb(10,10,12);
-   var ctrl=await env.CreateCoreWebView2ControllerAsync(surface.Handle,opts);
+   opts.DefaultBackgroundColor=beam?Color.FromArgb(0,0,0,0):area.light?Color.White:Color.FromArgb(10,10,12);
+   CoreWebView2Controller ctrl;
+   if(beam)ctrl=await env.CreateCoreWebView2CompositionControllerAsync(surface.Handle,opts);
+   else ctrl=await env.CreateCoreWebView2ControllerAsync(surface.Handle,opts);
    if(disposed){ctrl.Close();return;}
    controller=ctrl;web=ctrl.CoreWebView2;
    ctrl.AllowExternalDrop=false;
@@ -193,6 +201,10 @@ internal sealed class CommunityPage:IDisposable {
    ctrl.ShouldDetectMonitorScaleChanges=true;
    lastOrigin=Sys.Origin(owner);lastDpi=Sys.GetDpiForWindow(owner);
    ctrl.Bounds=new Rectangle(0,0,area.w,area.h);
+   if(beam){
+    ctrl.DefaultBackgroundColor=Color.FromArgb(0,0,0,0);
+    composited=new BeamSurface();composited.Attach(surface.Handle,(CoreWebView2CompositionController)ctrl);
+   }
    var settings=web.Settings;
    settings.AreDevToolsEnabled=false;settings.AreHostObjectsAllowed=false;settings.IsGeneralAutofillEnabled=false;
    settings.AreBrowserAcceleratorKeysEnabled=false;settings.IsStatusBarEnabled=false;settings.AreDefaultContextMenusEnabled=false;
@@ -209,7 +221,7 @@ internal sealed class CommunityPage:IDisposable {
    web.WebResourceRequested+=(s,e)=>{
     string uri=e.Request.Uri;
     string file=uri.StartsWith(origin,StringComparison.Ordinal)?uri.Substring(origin.Length):"";
-    if(e.Request.Method=="GET"&&(file=="management.js"||(stats?(file=="stats.html"||file=="stats.js"||file=="stats.css"):(file=="index.html"||file=="local.js")))){
+    if(e.Request.Method=="GET"&&(file=="management.js"||(beam?(file=="beam.html"||file=="beam.css"||file=="beam.js"):stats?(file=="stats.html"||file=="stats.js"||file=="stats.css"):(file=="index.html"||file=="local.js")))){
      string ct=file.EndsWith(".html")?"text/html":file.EndsWith(".css")?"text/css":"application/javascript";
      e.Response=env.CreateWebResourceResponse(new MemoryStream(File.ReadAllBytes(Path.Combine(folder,file)),false),200,"OK","Content-Type: "+ct+"; charset=utf-8\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n");
     }else{
@@ -225,6 +237,12 @@ internal sealed class CommunityPage:IDisposable {
    string raw=args.TryGetWebMessageAsString();if(raw==null||raw.Length>4096)return;
    var c=serializer.Deserialize<WebCommand>(raw);
    if(c==null)return;
+   if(beam){
+    if(c.action=="ready")ready=true;
+    if(c.action=="canvas"||c.action=="vector")BeamKind=c.action;
+    if(c.action=="fault")Fault(null,"beam");
+    return;
+   }
    if(c.action=="ready"){
     ready=true;Send(new{type=stats?"prefs":"init",prefs=test?new PanelPrefs():PanelPrefs.Live,light=area.light});return;
    }
@@ -271,6 +289,17 @@ internal sealed class CommunityPage:IDisposable {
   worker.Query(message);
  }
  void Send(object obj){if(!disposed&&web!=null)web.PostWebMessageAsJson(serializer.Serialize(obj));}
+ public void ShowBeam(Spot s,PanelPrefs prefs,bool running){
+  if(!beam||!ready||disposed)return;
+  if(!controller.IsVisible)controller.IsVisible=true;
+  Send(new{type="beam",width=s.w,height=s.h,scale=s.scale,radius=s.corner,dark=!s.light,
+   palette=prefs.activityColor,speed=prefs.beamSpeed/100.0,thickness=prefs.beamThickness/100.0,mono=prefs.mono,running});
+ }
+ public void SuspendBeam(){
+  if(!beam||disposed)return;
+  surface.Hide();
+  try{if(ready){Send(new{type="suspend"});controller.IsVisible=false;}}catch{Failed=true;}
+ }
  public void Sample(object data,int openId){
   if(stats&&ready&&data!=null)Send(new{type="sample",data=data,openId});
  }
@@ -288,11 +317,11 @@ internal sealed class CommunityPage:IDisposable {
   if(disposed||Failed)return false;
   if(!ready&&DateTime.UtcNow.Ticks-born>TimeSpan.FromSeconds(18).Ticks){Fault(null,"timed-out");return false;}
   if(surface!=null&&!Sys.IsWindow(surface.Handle))return false;
-  if(area.light!=s.light&&ready)Send(new{type="theme",light=s.light});
+  if(!beam&&area.light!=s.light&&ready)Send(new{type="theme",light=s.light});
   bool resized=area.w!=s.w||area.h!=s.h;
   bool moved=area.x!=s.x||area.y!=s.y||resized;
   if(moved){
-   if(surface!=null&&!Sys.SetWindowPos(surface.Handle,IntPtr.Zero,s.x,s.y,s.w,s.h,0x10|(stats?0u:0x40u)|0x200))return false;
+   if(surface!=null&&!Sys.SetWindowPos(surface.Handle,IntPtr.Zero,s.x,s.y,s.w,s.h,0x10|(beam?4u:stats?0u:0x40u)|0x200))return false;
    if(controller!=null&&resized)controller.Bounds=new Rectangle(0,0,s.w,s.h);
   }
   if(controller!=null){
@@ -307,6 +336,7 @@ internal sealed class CommunityPage:IDisposable {
  public void Dispose(){
   if(disposed)return;disposed=true;
   if(worker!=null)worker.Dispose();
+  if(composited!=null){composited.Dispose();composited=null;}
   try{if(controller!=null)controller.Close();}catch{}
   web=null;controller=null;env=null;
   if(surface!=null)surface.Dispose();dispatch.Dispose();

@@ -51,7 +51,7 @@ Copy-VerifiedMember $sdk 'lib/net462/Microsoft.Web.WebView2.Core.dll' "$target\M
 Copy-VerifiedMember $sdk 'runtimes/win-x64/native/WebView2Loader.dll' "$target\WebView2Loader.dll"
 $files=@(
  'board.mjs','community-data.mjs','details.mjs','fast-index.mjs','meter.mjs','powertools.mjs','session-data.mjs','usage-core.mjs',
- '.codex-plugin/plugin.json','skills/token-meter/SKILL.md','PowerTools/index.html','PowerTools/stats.html','PowerTools/local.js',
+ '.codex-plugin/plugin.json','skills/token-meter/SKILL.md','PowerTools/index.html','PowerTools/stats.html','PowerTools/beam.html','PowerTools/local.js',
  'LICENSE.powertools.txt','LICENSE.upstream.txt','licenses/LICENSE-agy','licenses/LICENSE-citizenll.txt','licenses/LICENSE-font','licenses/LICENSE-icons',
  'licenses/react-dom.txt','licenses/react.txt','licenses/scheduler.txt','licenses/WebView2-LICENSE.txt','licenses/WebView2-NOTICE.txt'
 )
@@ -71,7 +71,7 @@ if($LASTEXITCODE){throw 'Popup assembly failed.'}
 & "$tools\build-native.ps1" -OutputDirectory $target -SourceDirectory $src |Out-Null
 $fx=Join-Path $env:windir 'Microsoft.NET\Framework64\v4.0.30319'
 $refs=@('System.dll','System.Core.dll','System.Drawing.dll','System.Windows.Forms.dll','System.Web.Extensions.dll','WPF\WindowsBase.dll','WPF\UIAutomationClient.dll','WPF\UIAutomationTypes.dll')|ForEach-Object { '/reference:'+(Join-Path $fx $_) }
-& "$fx\csc.exe" /nologo /utf8output /codepage:65001 /target:winexe /optimize+ /platform:x64 "/win32manifest:$src\inline.manifest" "/win32icon:$stage\meter.ico" "/out:$target\CodexMeterBar.exe" @refs "/reference:$target\Microsoft.Web.WebView2.Core.dll" "$src\Community.cs" "$src\SessionPopup.cs" "$src\Power.cs" "$src\Rich.cs" "$src\Sidebar.cs"
+& "$fx\csc.exe" /nologo /utf8output /codepage:65001 /target:winexe /optimize+ /platform:x64 "/win32manifest:$src\inline.manifest" "/win32icon:$stage\meter.ico" "/out:$target\CodexMeterBar.exe" @refs "/reference:$target\Microsoft.Web.WebView2.Core.dll" "$src\Community.cs" "$src\SessionPopup.cs" "$src\Power.cs" "$src\Rich.cs" "$src\Sidebar.cs" "$src\Beam.cs"
 if($LASTEXITCODE){throw 'UI compilation failed.'}
 [IO.File]::WriteAllText("$target\node-runtime.txt",$node,[Text.UTF8Encoding]::new($false))
 $inventory=Get-ChildItem -LiteralPath $target -Recurse -Force -File |ForEach-Object {

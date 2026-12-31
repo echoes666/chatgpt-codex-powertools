@@ -49,6 +49,17 @@ internal static class PopupTest {
   await Expect("!!el('range-"+id+"')","menu");
   await Browser("el('range-"+id+"').click()");
  }
+ static async Task Preference(string label,string choice,string property,string expected){
+  var selector="root.querySelector('[aria-label=\""+label+"\"]')";
+  await Expect("!root.querySelector(':popover-open')",label+" previous menu dismissed");
+  await Expect("!!"+selector,label);
+  await Browser(selector+".click()");
+  string item="Array.from(root.querySelectorAll(':popover-open button[role=option]')).find(n=>n.textContent.trim()==='"+choice+"')";
+  await Expect("!!"+item,label+" option");
+  await Browser(item+".click()");
+  await Expect("String(JSON.parse(localStorage.ptPreferences)."+property+")==='"+expected+"'",label+" persisted locally");
+  await Expect("!root.querySelector(':popover-open')",label+" menu dismissed");
+ }
  static async Task Dashboard(Form form){
   string demo=Environment.GetEnvironmentVariable("CODEX_HOME");
   if(String.IsNullOrEmpty(demo)||Path.GetDirectoryName(demo)!=dir||!Path.GetFileName(demo).StartsWith("demo-"))throw new Exception("isolated test directory required");
@@ -72,6 +83,12 @@ internal static class PopupTest {
   await SelectPeriod("7d");await Ready(()=>(int)Get(panel,"RecordCount")==4,"distinct seven days");
   await SelectPeriod("weeklyQuota");await Ready(()=>(int)Get(panel,"RecordCount")==3,"cycle after return");
   await Browser("el('tab-5').click()");await Expect("!!el('settings-cat-general')","settings");
+  await Browser("el('settings-cat-beams').click()");
+  await Preference("流光配色","极光","activityColor","aurora");
+  await Preference("流光速度","150%","beamSpeed","150");
+  await Preference("流光粗细","75%","beamThickness","75");
+  await Expect("JSON.parse(localStorage.ptPreferences).beamSpeed===150 && JSON.parse(localStorage.ptPreferences).beamThickness===75 && JSON.parse(localStorage.ptPreferences).activityColor==='aurora'","independent beam preferences");
+  Log("Beam controls passed in the isolated settings view.");
   await Browser("el('tab-0').click()");await Expect("el('range-summary')?.textContent.includes('重置')&&el('range').getBoundingClientRect().width>0","restored overview");
   Log("Menu, renewal, new data, seven days, cache and tab restore passed.");
  }

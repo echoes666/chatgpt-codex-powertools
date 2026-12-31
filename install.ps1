@@ -42,7 +42,7 @@ foreach($entry in $manifest){
  $file=Get-Item -Force -LiteralPath (Join-Path $package $n)
  if($file.LinkType -or $file.PSIsContainer -or (Get-FileHash -LiteralPath $file.FullName).Hash -ne $entry.sha256){throw 'Build output changed.'}
 }
-foreach($name in 'CodexMeterBar.exe','MeterHost.exe','PowerTools/stats.js','PowerTools/management.js','meter.mjs','.codex-plugin/plugin.json','node-runtime.txt'){
+foreach($name in 'CodexMeterBar.exe','MeterHost.exe','PowerTools/stats.js','PowerTools/management.js','PowerTools/beam.js','PowerTools/beam.html','PowerTools/beam.css','meter.mjs','.codex-plugin/plugin.json','node-runtime.txt'){
  if(!$names.Contains($name)){throw 'Incomplete plugin package.'}
 }
 $market=Join-Path $InstallRoot '.agents\plugins'
