@@ -1,0 +1,144 @@
+// Local PowerTools analytics. Design and time bins adapted from Agy Powertools 2.20.29
+// lib/dashboard.mjs, lib/native-panels.js. MIT: see LICENSE.powertools.txt.
+import {dbFor,approvedFile,catalog,queryStarts,readFileEvents,rowsFrom,getSamples} from './meter.mjs';
+import {createInterface} from 'node:readline';
+import {createHash} from 'node:crypto';
+import {basename} from 'node:path';
+import {pathToFileURL} from 'node:url';
+import {summarizeSpeedSamples,resolveReqCacheHit} from './powertools.mjs';
+const cache=new Map(), displayed=new Map();
+const safe=x=>typeof x==='string'&&/^[a-zA-Z0-9_ .-]{1,72}$/.test(x)?x:'未记录';
+const dt=(t,sec=true)=>{const d=new Date(t);return [d.getMonth()+1,d.getDate()].map(n=>String(n).padStart(2,'0')).join('-')+' '+d.toTimeString().slice(0,sec?8:5)};
+const one=n=>Number.isFinite(n)?Math.round(n*10)/10:null;
+const pct=(n,c)=>n>0&&Number.isFinite(c)&&n>=c&&c>=0?resolveReqCacheHit({inputTokens:n-c,cacheReadTokens:c}):null;
+const bound=(x,max,def=0)=>Number.isInteger(x)&&x>=0&&x<=max?x:def;
+const src=r=>r.source==='vscode'||r.source==='appServer'?1:r.source==='cli'||r.source==='exec'?2:/thread_spawn|subagent/.test(r.source||'')?3:4;
+export {filesFor,src};
+export function period(range,now){
+ const start=new Date(now);start.setHours(0,0,0,0);const today=+start;
+ if(range===0||range===5)return {from:0,to:now};
+ if(range===6){start.setDate(1);return {from:+start,to:now}}
+ if(range===7)return {from:now-86400000,to:now};
+ if(range===8){start.setDate(start.getDate()-(start.getDay()+6)%7);return {from:+start,to:now}}
+ if(range===2){start.setDate(start.getDate()-1);return {from:+start,to:today-1}}
+ if(range===3||range===4)start.setDate(start.getDate()-(range===3?6:29));
+ return {from:+start,to:now};
+}
+function filesFor(range,key,now,from,to){
+ if(range===0){
+  if(!/^[a-f0-9]{64}$/.test(key||''))throw Error('NO_THREAD');
+  const visible=catalog('view:'+key,now).files;
+  const local=dbFor('state_5');if(!local)throw Error('NO_INDEX');
+  try{
+   const project=local.prepare("SELECT cwd FROM threads WHERE id=?");
+   return visible.map(row=>({...row,cwd:project.get(row.id)?.cwd}));
+  }finally{local.close()}
+ }
+ const db=dbFor('state_5');if(!db)throw Error('NO_INDEX');
+ try{
+  if(db.prepare("SELECT 1 FROM threads WHERE creator_account_id IS NOT NULL AND creator_user_id IS NOT NULL GROUP BY creator_account_id,creator_user_id LIMIT 1 OFFSET 1").get())throw Error('MULTI_SCOPE');
+  return db.prepare("SELECT id,rollout_path,source,model,tokens_used,cwd FROM threads WHERE creator_account_id IS NOT NULL AND creator_user_id IS NOT NULL AND (updated_at_ms>=? OR created_at_ms>=?) AND (created_at_ms<=? OR created_at_ms IS NULL) ORDER BY updated_at_ms DESC").all(from,from,to);
+ }finally{db.close()}
+}
+let previous;
+export function loadSet(opt,now=Date.now(),progress=()=>{}){
+ const range=bound(opt.range,8,1),key=range===0?opt.key:'';
+ const {from,to}=period(range,now);
+ if(!opt.refresh&&previous&&previous.range===range&&previous.key===key&&previous.from===from&&now-previous.now<60000)return previous;
+ const files=filesFor(range,key,now,from,to),seen=new Set(),items=[],origins=new Map();
+ let missing=0,empty=0,broken=0,scanned=0,log,latest=0;
+ try{log=dbFor('logs_2')}catch{}
+ try{
+  for(const f of files){
+   scanned++;const tick=Date.now();if(tick-latest>250){progress({progress:scanned,of:files.length});latest=tick}
+   try{
+    const file=approvedFile(f.rollout_path);if(!file){if(f.tokens_used===0)empty++;else missing++;continue}
+    if(seen.has(file))continue;seen.add(file);
+    const st=readFileEvents(file,f.id,cache);broken+=st.broken;
+    const rows=rowsFrom(st,to,from);
+    const times=rows.length?queryStarts(log,f.id,rows[0].at-900000,rows.at(-1).at):[];
+    const rates=new Map(getSamples(rows,times).map(s=>[s.at,s]));
+    let source=src(f);
+    const name=basename(f.cwd||'').trim();
+    origins.set(scanned,{thread:f.id,project:f.cwd?'项目 '+createHash('sha256').update(f.cwd.toLowerCase()).digest('hex').slice(0,6).toUpperCase():'未归属项目',folder:name&&!/[@\\/:\x00-\x1f]/.test(name)?name.slice(0,58):''});
+    for(const r of rows){
+     const s=rates.get(r.at);
+     items.push({at:r.at,kind:'usage',chat:scanned,source,model:safe(r.model||f.model),requested:r.requested,ttft:r.ttft,fast:r.fast,write:r.cacheWrite||0,total:r.total,input:r.input,cached:r.cached,output:r.output,think:r.reasoning,rate:s?.rate??null,ms:s?.ms??null,estimate:!!s?.estimated});
+    }
+    for(const e of st.issues||[])if(e.at>=from&&e.at<=to)items.push({at:e.at,kind:e.kind,chat:scanned,source,model:safe(e.model||f.model)});
+   }catch{missing++}
+  }
+ }finally{log?.close()}
+ items.sort((a,b)=>b.at-a.at);
+ if(cache.size>700){for(const f of cache.keys()){if(cache.size<=500)break;cache.delete(f)}}
+ previous={range,key,now,from,to,missing,broken,empty,items,origins};
+ return previous;
+}
+const make=()=>({n:0,total:0,input:0,cached:0,output:0,reason:0,measured:0,estimates:0,ms:0,out:0,peak:null,errors:0,retries:0,unclassified:false});
+function add(t,r,useEstimate){
+ if(r.kind!=='usage'){if(r.kind==='retry')t.retries++;else t.errors++;return}
+ t.n++;t.total+=r.total;
+ if(r.input==null||r.output==null||r.cached==null||r.cached>r.input)t.unclassified=true;
+ t.input+=r.input||0;t.cached+=r.cached||0;t.output+=r.output||0;t.reason+=r.think||0;
+ if(r.ms>0&&(useEstimate||!r.estimate)){
+  t.ms+=r.ms;t.out+=r.output;t.measured++;t.estimates+=+r.estimate;t.peak=Math.max(t.peak||0,r.rate)
+ }
+}
+function finish(t){
+ t.hit=t.unclassified?null:pct(t.input,t.cached);
+ t.speed=t.ms?one(t.out*1000/t.ms):null;t.peak=one(t.peak);
+ if(t.unclassified){t.input=null;t.cached=null;t.output=null}
+ return t;
+}
+export function report(set,opt){
+ const start=set.from||set.items.at(-1)?.at||set.to-1000,end=Math.max(set.to,start+1),span=end-start;
+ const source=bound(opt.source,4),which=bound(opt.model,2000),useEstimate=opt.estimate!==false;
+ const sourceItems=set.items.filter(r=>!source||r.source===source);
+ const names=[...new Set(sourceItems.map(r=>r.model))].sort();
+ const validModel=which<=names.length?which:0;
+ const all=validModel?sourceItems.filter(r=>r.model===names[validModel-1]):sourceItems;
+ const models=new Map(),chats=new Set(),sum=make(),spark=Array.from({length:32},make);
+ const heat=Array.from({length:7*42},()=>({n:0,tok:0}));
+ const step=Math.max(1,span/heat.length);
+ const allRates=[];
+ for(const r of all){
+  if(!models.has(r.model))models.set(r.model,{...make(),name:r.model,index:names.indexOf(r.model)+1,health:Array(32).fill(0)});
+  const model=models.get(r.model);const k=Math.min(31,Math.max(0,Math.floor((r.at-start)*32/span)));
+  add(sum,r,useEstimate);add(model,r,useEstimate);add(spark[k],r,useEstimate);
+  model.health[k]=Math.max(model.health[k],r.kind==='error'?3:r.kind==='retry'?2:1);
+  if(r.kind==='usage'){
+   chats.add(r.chat);let b=heat[Math.max(0,Math.min(heat.length-1,Math.floor((r.at-start)/step)))];b.n++;b.tok+=r.total;
+   if(r.ms>0&&(useEstimate||!r.estimate))allRates.push({output:r.output,duration:r.ms,tps:r.output*1000/r.ms});
+  }
+ }
+ const weighted=summarizeSpeedSamples(allRates);
+ finish(sum);sum.speed=one(weighted.avgTps);sum.peak=one(weighted.peakTps);
+ const startBucket=bound(opt.bucket,294),filter=bound(opt.filter,3);
+ let events=all.filter(r=>!startBucket||Math.min(293,Math.floor((r.at-start)/step))===startBucket-1);
+ if(opt.errors)events=events.filter(r=>r.kind!=='usage');
+ else if(filter===1)events=events.filter(r=>r.kind==='usage'&&r.input>0&&r.cached!=null&&r.cached/r.input<.5);
+ else if(filter===2)events=events.filter(r=>r.kind==='usage'&&r.ms>0&&(useEstimate||!r.estimate));
+ else if(filter===3)events=events.filter(r=>r.kind==='usage'&&r.output>0&&r.think>0);
+ if(opt.reverse)events=[...events].reverse();
+ const per=bound(opt.take,25,10)||10,pages=Math.max(1,Math.ceil(events.length/per)),page=Math.min(pages-1,bound(opt.page,1000000));
+ const lines=events.slice(page*per,(page+1)*per).map(r=>({time:dt(r.at),name:r.model,source:r.source,kind:r.kind,
+  total:r.total,input:r.input,cached:r.cached,output:r.output,think:r.think,hit:pct(r.input,r.cached),rate:useEstimate||!r.estimate?one(r.rate):null,
+  ms:useEstimate||!r.estimate?r.ms:null,estimated:r.estimate}));
+ const stamp=t=>span>172800000?dt(t,false):new Date(t).toTimeString().slice(0,5);
+ heat.forEach((h,i)=>{h.caption=stamp(start+i*step)+' – '+stamp(Math.min(end,start+(i+1)*step))});
+ const rank=[...models.values()].map(finish).sort((a,b)=>b.total-a.total);
+ return {ok:true,range:set.range,source,model:validModel,from:dt(start,false),until:dt(end,false),asOf:dt(set.now).slice(-8),
+  missing:set.missing,empty:set.empty,broken:set.broken,sessions:chats.size,sum,models:rank,names,series:spark.map(finish),
+  heat,ticks:[0,.25,.5,.75,1].map(x=>stamp(start+span*x)),rows:lines,page,pages,events:events.length};
+}
+if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href){
+ const out=v=>process.stdout.write(JSON.stringify(v)+'\n');
+ const rl=createInterface({input:process.stdin,crlfDelay:Infinity});
+ for await(const text of rl){
+  if(text==='quit')break;
+  try{
+   if(text.length>1200)throw Error('invalid');const opt=JSON.parse(text.replace(/^\ufeff/,''));
+   const set=loadSet(opt,Date.now(),opt.progress?out:()=>{});out(report(set,opt))
+  }catch(e){out({ok:false,error:['NO_INDEX','NO_THREAD','MULTI_SCOPE'].includes(e?.message)?e.message:'READ_ERROR'})}
+ }
+}

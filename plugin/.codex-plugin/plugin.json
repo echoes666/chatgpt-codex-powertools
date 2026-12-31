@@ -1,0 +1,20 @@
+{
+  "name": "codex-token-meter",
+  "version": "1.3.0",
+  "description": "在 Codex 输入栏显示 Token 用量、缓存命中率和输出速度。点击或悬停查看会话统计，侧栏可查看分时用量、请求、错误和设置。",
+  "license": "MIT",
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "Powertools · Codex",
+    "shortDescription": "在 Codex 侧栏查看用量、请求明细和模型表现",
+    "longDescription": "点击侧栏 Powertools 查看热力图、模型与项目分布、用量记录和参考价格。支持事件搜索、缓存异常、日期范围和分类设置。原生用量菜单优先显示。",
+    "category": "Productivity",
+    "brandColor": "#157A67",
+    "logo": "./assets/logo.png",
+    "defaultPrompt": [
+      "查看当前会话的 token 用量、缓存命中率和输出速度。",
+      "查看今天的 Codex 用量。"
+    ]
+  },
+  "mcpServers": "./.mcp.json"
+}

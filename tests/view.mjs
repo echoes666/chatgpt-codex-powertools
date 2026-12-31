@@ -1,0 +1,38 @@
+import fs from 'node:fs';
+import {join} from 'node:path';
+import {pathToFileURL} from 'node:url';
+import {DatabaseSync} from 'node:sqlite';
+import {createHash} from 'node:crypto';
+import assert from 'node:assert/strict';
+const file=process.argv[2];
+delete process.env.CODEX_THREAD_ID;
+const dir=fs.mkdtempSync(join(process.cwd(),'view-case-'));
+process.env.CODEX_HOME=dir;
+const {snapshot}=await import(pathToFileURL(file));
+const root=join(dir,'sessions');fs.mkdirSync(root);
+const db=new DatabaseSync(join(dir,'state_5.sqlite'),{readOnly:false});
+db.exec('create table threads(id text, name text,title text,source text,archived integer,rollout_path text,creator_account_id text,creator_user_id text,updated_at_ms integer,created_at_ms integer,model text)');
+const now=Date.now()-45000;
+const labels=['','测试  一','Zoom • Query','No title','测试   一'];
+function add(n,total,source='vscode',owner='one'){
+ const path=join(root,'rollout-2000-01-01T00-00-00-'+n+'.jsonl');
+ const id='e'+n;
+ db.prepare('insert into threads values(?,?,?,?,?,?,?,?,?,?,?)').run(id,labels[n],labels[n],source,0,path,owner,owner,now+n,now+n,'model');
+ const ev={timestamp:new Date(now+n).toISOString(),ordinal:3,type:'token_usage_record',payload:{thread_id:id,turn_id:'turn',response_id:'resp'+n,usage:{input_tokens:total-10,cached_input_tokens:50,output_tokens:10,total_tokens:total}}};
+ fs.writeFileSync(path,JSON.stringify(ev)+'\n');
+}
+const get=text=>snapshot('view:'+createHash('sha256').update(text.trim().replace(/\s+/gu,' ')).digest('hex'));
+add(1,1234);add(2,4321);add(3,9999,'exec');
+assert.equal(get('测试 一').total,1234);
+assert.equal(get('Zoom • Query').total,4321);
+assert.equal(get('测试 一').total,1234);
+assert.throws(()=>get('No title'),/NO_THREAD/);
+assert.throws(()=>get('Unknown'),/NO_THREAD/);
+assert.ok(!JSON.stringify(get('测试 一')).includes('测试'));
+add(4,850);
+assert.throws(()=>get('测试 一'),/NO_THREAD/);
+db.prepare("update threads set archived=1 where id='e4'").run();
+assert.equal(get('测试 一').total,1234);
+db.prepare("update threads set creator_user_id='two',creator_account_id='two' where id='e4'").run();
+assert.throws(()=>get('测试 一'),/MULTI_SCOPE/);
+db.close();console.log('View tests passed: exact foreground, latest background ignored, switch and return, exclude jobs, unknown title, no title disclosure, duplicate titles, archived duplicates, separate profiles.');

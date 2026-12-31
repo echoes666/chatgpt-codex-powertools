@@ -1,0 +1,62 @@
+import fs from 'node:fs';
+import {join} from 'node:path';
+import {pathToFileURL} from 'node:url';
+import {createHash} from 'node:crypto';
+import {inflateRawSync} from 'node:zlib';
+import {DatabaseSync} from 'node:sqlite';
+import assert from 'node:assert/strict';
+const dir=fs.mkdtempSync(join(process.cwd(),'events-'));
+process.env.CODEX_HOME=dir;
+delete process.env.CODEX_THREAD_ID;
+const moduleFor=n=>import(pathToFileURL(join(process.argv[2],n+'.mjs')));
+const {fastSet,adopt,freeze}=await moduleFor('fast-index');
+const {packageData}=await moduleFor('community-data');
+const {loadSet}=await moduleFor('board');
+const {snapshot}=await moduleFor('meter');
+const db=new DatabaseSync(join(dir,'state_5.sqlite'));
+db.exec('create table threads(id text,title text,name text,cwd text,rollout_path text,source text,model text,tokens_used integer,archived integer,creator_account_id text,creator_user_id text,created_at_ms integer,updated_at_ms integer)');
+db.exec('create table thread_spawn_edges(parent_thread_id text,child_thread_id text)');
+const root=join(dir,'sessions');fs.mkdirSync(root);
+const now=Date.now(),start=now-500000;
+const model='gpt-6.2-sol';
+const usage=(id,number,time,outputTokens=50)=>JSON.stringify({timestamp:new Date(time).toISOString(),type:'token_usage_record',payload:{turn_id:'first',thread_id:id,response_id:id+'-'+number,model,usage:{input_tokens:900,output_tokens:outputTokens,total_tokens:900+outputTokens,cached_input_tokens:720,reasoning_output_tokens:10}}});
+const record=(time,type,payload)=>JSON.stringify({timestamp:new Date(time).toISOString(),type,payload});
+function thread(n,id,parent=false){
+ const file=join(root,'rollout-2000-01-01T00-00-00-00'+n+'.jsonl');
+ db.prepare('insert into threads values(?,?,?,?,?,?,?,?,?,?,?,?,?)').run(id,'Sample '+n,null,'REDACTED_FOLDER',file,parent?'appServer':'subagent',model,950,0,'test-scope','test-user',start,now);
+ const contents=[record(start,'event_msg',{type:'task_started',turn_id:'first'}),
+  record(start+5,'response_item',{type:'message',role:'user',content:'PRIVATE_MESSAGE'.repeat(100000)}),
+  record(start+20,'event_msg',{type:'stream_error',message:'PRIVATE_ERROR'}),
+  usage(id,1,start+2500),record(start+3000,'event_msg',{type:'task_complete',time_to_first_token_ms:450})];
+ fs.writeFileSync(file,contents.join('\n')+'\n');return file;
+}
+const file=thread(1,'main-fixture',true);thread(2,'agent-fixture');
+db.exec("insert into thread_spawn_edges values('main-fixture','agent-fixture')");
+const key=createHash('sha256').update('Sample 1').digest('hex');
+const cold=await fastSet({range:5},now);
+assert.equal(cold.items.length,4);
+assert.deepEqual(packageData({preset:'all'},undefined,cold).rows,packageData({preset:'all'},undefined,loadSet({range:5},now)).rows);
+assert.equal(cold.missing,0);
+const cache=freeze();
+const plain=inflateRawSync(Buffer.from(cache,'base64')).toString();
+assert.doesNotMatch(plain,/PRIVATE_|REDACTED_FOLDER|main-fixture|agent-fixture|Sample|rollout|test-scope/);
+assert.equal(adopt('invalid format'),false);assert.equal(adopt(cache),true);
+const warm=await fastSet({range:5},now);assert.equal(warm.hits,2);assert.equal(warm.scanned,0);
+const detail=snapshot('view:'+key,false,true).session;
+assert.equal(detail.agents.length,1);assert.equal(detail.telemetry.cacheHitPercent,80);
+assert.equal(detail.telemetry.totalTokens,950);assert.equal(detail.requests[0].retries,1);
+assert.equal(detail.telemetry.avgTtftMs,450);assert.doesNotMatch(JSON.stringify(detail),/PRIVATE_|main-fixture|agent-fixture|Sample|rollout|test-scope/);
+const tail=usage('main-fixture',2,now-60000);
+fs.appendFileSync(file,tail.slice(0,44));
+const partial=await fastSet({range:5},now);
+assert.equal(partial.hits,1);assert.equal(partial.items.length,4);
+fs.appendFileSync(file,tail.slice(44)+'\n');
+const updated=await fastSet({range:5},now);
+assert.equal(updated.items.length,5);assert.equal(updated.hits,1);
+fs.appendFileSync(file,usage('main-fixture',3,now-500)+'\n');
+assert.equal((await fastSet({range:5},now)).items.length,6);
+assert.equal((await fastSet({range:5},now)).hits,1);
+db.exec("update threads set creator_user_id='different' where id='agent-fixture'");
+await assert.rejects(()=>fastSet({range:5},now),/MULTI_SCOPE/);
+db.close();
+console.log('Index accuracy, live writes, partial lines, child stats, identity isolation and redaction passed.');

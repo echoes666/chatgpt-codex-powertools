@@ -1,0 +1,78 @@
+// Offline data interface for citizenll/codex-powertools v0.6.1.
+import {loadSet} from './board.mjs';
+import {fastSet,freeze,adopt} from './fast-index.mjs';
+import {catalog} from './meter.mjs';
+import {createInterface} from 'node:readline';
+import {createHash} from 'node:crypto';
+import {pathToFileURL} from 'node:url';
+const anon=id=>'chat-'+createHash('sha256').update(id||'').digest('hex').slice(0,12);
+const pick=(o,k,def)=>typeof o[k]==='boolean'?o[k]:def;
+function span(preset,days){
+ if(preset==='month')return 6;
+ if(preset==='24h')return 7;
+ if(preset==='week')return 8;
+ if(preset==='yesterday')return 2;
+ let n=({today:1,yesterday:2,'24h':2,week:7,'7d':7,'30d':30,month:31,custom:9999,all:9999,current:1})[preset]||1;
+ n=Math.max(n,[1,2,7,30].includes(days)?days:1);
+ return n>30?5:n>7?4:n>1?3:1;
+}
+export function packageData(o={},progress=()=>{},fromIndex=null){
+ const now=Date.now();let selected='';
+ if(/^[a-f0-9]{64}$/.test(o.key||''))try{selected=catalog('view:'+o.key,now).files[0].id}catch{}
+ let target=o.eventPage?span('today',o.days):o.preset==='current'&&selected?0:span(o.preset,1);
+ const set=fromIndex||loadSet({range:target,key:o.key,refresh:o.refresh===true},now,progress);
+ const rows=[],errors=[],catalogue=new Set(),errorsSeen=new Set();
+ let skip=0,estimated=0,sessionCount=0;
+ const touched=new Set(),unpriced=new Set();
+ const safeSources=['','app','cli','acp','t3'];
+ const windowDays=[1,2,7,30].includes(o.days)?o.days:1;
+ const limit=new Date(now);limit.setHours(0,0,0,0);limit.setDate(limit.getDate()-windowDays+1);
+ const priority=!!o.eventPage,active=(!priority&&o.preset==='current')||o.active;
+ const aliases=new Map();
+ for(const [index,origin] of set.origins){
+  let label=pick(o,'mask',true)?origin.project:origin.folder||origin.project;
+  aliases.set(index,{id:anon(origin.thread),label,current:origin.thread===selected});
+ }
+ for(const r of set.items){
+  const entry=aliases.get(r.chat);if(!entry)continue;
+  if(active&&!entry.current||priority&&r.at<+limit||o.cli===false&&r.source===2||o.children===false&&r.source===3)continue;
+  const source=safeSources[r.source]||'app';
+  if(r.kind!=='usage'){
+   const key=r.chat+'-'+r.at+'-'+r.kind;
+   if(!errorsSeen.has(key))errors.push([r.at,entry.label,r.kind==='retry'?'流式连接中断 · 重试':'请求错误',entry.id,r.model,source]);
+   errorsSeen.add(key);continue
+  }
+  if(![r.input,r.cached,r.output].every(Number.isSafeInteger)||r.input<r.cached){skip++;continue}
+  touched.add(r.chat);catalogue.add(r.model);
+  if(r.estimate&&r.ms)estimated++;
+  const ms=r.estimate&&!pick(o,'estimate',true)?0:r.ms||0;
+  const recognized=/^gpt-(6\.3-astra|6\.2-astra|6\.2-sol|6\.1-terra|6\.1-sol|6-astra|6-sol|6-luna|5\.6-luna)$/.test(r.model);
+  if(!recognized)unpriced.add(r.model);
+  rows.push([r.at,r.model,entry.label,r.input-r.cached,r.cached,r.output,r.think||0,ms,entry.id,rows.length+1,r.write||0,!!r.fast,source,r.ttft||null,r.estimate, r.requested||'']);
+ }
+ const catalogRows=[...catalogue].sort().map(model=>({model,efforts:[]}));
+ return {type:'data',rows,errors,catalog:catalogRows,prices:{},days:windowDays,miss:set.broken+set.missing+skip,empty:set.empty,
+  current:selected?anon(selected):null,estimated,sessions:touched.size,unpriced:unpriced.size,from:set.from,asOf:now,preset:o.preset||'today',
+  onCurrent:!!active,unknownThread:!!active&&!selected};
+}
+if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href){
+ const rl=createInterface({input:process.stdin,crlfDelay:Infinity});
+ for await(const line of rl){
+  if(line==='quit')break;
+  if(line.startsWith('@memory:')){adopt(line.slice(8));continue}
+  try{
+   if(line.length>2500)throw Error('too long');
+   const args=JSON.parse(line.replace(/^\uFEFF/,''));
+   const range=args.eventPage?span('today',args.days):args.preset==='current'?0:span(args.preset,1);
+   let data;
+   try{
+    data=await fastSet({range,key:args.key},Date.now(),progress=>{if(args.progress)process.stdout.write(JSON.stringify({type:'progress',...progress})+'\n')});
+   }catch(err){
+    if(range!==0||err.message!=='NO_THREAD')throw err;
+    data={items:[],origins:new Map(),missing:0,broken:0,empty:0,from:0};
+   }
+   process.stdout.write(JSON.stringify(packageData(args,()=>{},data))+'\n');
+   if(args.keepMemory&&range!==0&&data.scanned>0){const z=freeze();if(z)process.stdout.write('@memory:'+z+'\n')}
+  }catch(err){process.stdout.write(JSON.stringify({type:'error',reason:err.message==='MULTI_SCOPE'?'检测到多个独立档案，已停止汇总。':'暂时未读到可用的本地记录。'})+'\n')}
+ }
+}
