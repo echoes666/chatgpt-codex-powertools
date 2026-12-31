@@ -8,6 +8,7 @@ import {pathToFileURL} from 'node:url';
 const anon=id=>'chat-'+createHash('sha256').update(id||'').digest('hex').slice(0,12);
 const pick=(o,k,def)=>typeof o[k]==='boolean'?o[k]:def;
 function span(preset,days){
+ if(preset==='weeklyQuota')return 9;
  if(preset==='month')return 6;
  if(preset==='24h')return 7;
  if(preset==='week')return 8;
@@ -51,12 +52,30 @@ export function packageData(o={},progress=()=>{},fromIndex=null){
   rows.push([r.at,r.model,entry.label,r.input-r.cached,r.cached,r.output,r.think||0,ms,entry.id,rows.length+1,r.write||0,!!r.fast,source,r.ttft||null,r.estimate, r.requested||'']);
  }
  const catalogRows=[...catalogue].sort().map(model=>({model,efforts:[]}));
+ // Number from oldest to newest, so prepending a new request does not change all existing keys.
+ for(let i=0;i<rows.length;i++)rows[i][9]=rows.length-i;
  return {type:'data',rows,errors,catalog:catalogRows,prices:{},days:windowDays,miss:set.broken+set.missing+skip,empty:set.empty,
-  current:selected?anon(selected):null,estimated,sessions:touched.size,unpriced:unpriced.size,from:set.from,asOf:now,preset:o.preset||'today',
+  rangeId:set.range,eventPage:!!o.eventPage,
+  cycle:set.range===9?{start:set.from,resetAt:set.resetAt}:undefined,
+  current:selected?anon(selected):null,estimated,sessions:touched.size,unpriced:unpriced.size,from:set.from,asOf:set.now||now,preset:o.preset||'today',
   onCurrent:!!active,unknownThread:!!active&&!selected};
+}
+// Only reuse the part that is bit-for-bit equal and was acknowledged by this view.
+// A lost reply, new view or an unrelated filter always has a full-snapshot fallback.
+export function diffRows(rows,base,baseVersion,version){
+ if(!base||base.version!==baseVersion||!baseVersion)return {version,rows};
+ let reused=0;
+ outer:while(reused<Math.min(rows.length,base.rows.length)){
+  const a=rows[rows.length-1-reused],b=base.rows[base.rows.length-1-reused];
+  if(a.length!==b.length)break;
+  for(let i=0;i<a.length;i++)if(a[i]!==b[i])break outer;
+  reused++;
+ }
+ return reused?{version,baseVersion,reused,rows:rows.slice(0,rows.length-reused)}:{version,rows};
 }
 if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href){
  const rl=createInterface({input:process.stdin,crlfDelay:Infinity});
+ let base=null,seq=0;
  for await(const line of rl){
   if(line==='quit')break;
   if(line.startsWith('@memory:')){adopt(line.slice(8));continue}
@@ -71,8 +90,14 @@ if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href){
     if(range!==0||err.message!=='NO_THREAD')throw err;
     data={items:[],origins:new Map(),missing:0,broken:0,empty:0,from:0};
    }
-   process.stdout.write(JSON.stringify(packageData(args,()=>{},data))+'\n');
+   const reply=packageData(args,()=>{},data);
+   if(args.incremental){
+    const patch=diffRows(reply.rows,base,args.baseVersion,++seq);
+    base=reply.rows.length<=100000?{version:seq,rows:reply.rows}:null;
+    Object.assign(reply,patch);
+   }
+   process.stdout.write(JSON.stringify(reply)+'\n');
    if(args.keepMemory&&range!==0&&data.scanned>0){const z=freeze();if(z)process.stdout.write('@memory:'+z+'\n')}
-  }catch(err){process.stdout.write(JSON.stringify({type:'error',reason:err.message==='MULTI_SCOPE'?'检测到多个独立档案，已停止汇总。':'暂时未读到可用的本地记录。'})+'\n')}
+  }catch(err){process.stdout.write(JSON.stringify({type:'error',reason:err.message==='MULTI_SCOPE'?'检测到多个独立档案，已停止汇总。':err.message==='NO_WEEK'?'尚无有效的本次周期记录。有新的用量记录后请刷新。':'暂时未读到可用的本地记录。'})+'\n')}
  }
 }

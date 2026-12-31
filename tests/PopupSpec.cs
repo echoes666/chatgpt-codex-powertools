@@ -33,6 +33,63 @@ internal static class PopupTest {
  static async Task<string> Js(string e){
   return await View.ExecuteScriptAsync("(()=>{const root=document.getElementById('stats').shadowRoot;const el=s=>root.querySelector('[data-testid=\"'+s+'\"]');return ("+e+");})()");
  }
+ static async Task<string> Browser(string e){
+  return await View.ExecuteScriptAsync("(()=>{const host=document.getElementById('pt-page'),root=host.shadowRoot,el=s=>root.querySelector('[data-testid=\"agy-'+s+'\"]');return ("+e+");})()");
+ }
+ static async Task Expect(string expression,string name){
+  for(int i=0;i<160;i++){
+   if((bool)Get(panel,"Failed"))throw new Exception("dashboard "+name);
+   if(await Browser(expression)=="true")return;
+   await Task.Delay(35);
+  }
+  throw new Exception("timed out "+name);
+ }
+ static async Task SelectPeriod(string id){
+  await Browser("el('range').click()");
+  await Expect("!!el('range-"+id+"')","menu");
+  await Browser("el('range-"+id+"').click()");
+ }
+ static async Task Dashboard(Form form){
+  string demo=Environment.GetEnvironmentVariable("CODEX_HOME");
+  if(String.IsNullOrEmpty(demo)||Path.GetDirectoryName(demo)!=dir||!Path.GetFileName(demo).StartsWith("demo-"))throw new Exception("isolated test directory required");
+  string log=Directory.GetFiles(Path.Combine(demo,"sessions"),"*.jsonl").Single();
+  panel=(IDisposable)New("CommunityPage",form.Handle,Area(1464,1080,0,0,1464,1080,1.5),"",true);
+  await Ready(()=>ReadyToDraw&&(int)Get(panel,"RecordCount")>0,"dashboard");
+  await SelectPeriod("weeklyQuota");
+  await Expect("el('range').textContent.includes('本次周期')&&document.getElementById('status').textContent.includes('尚无有效')&&host.hasAttribute('data-await-cycle')","no weekly data");
+  File.AppendAllText(log,File.ReadAllText(Path.Combine(demo,"boundary.txt")));
+  await Browser("el('refresh-dashboard').click()");
+  await Expect("el('range-summary')?.textContent.includes('重置')&&!host.hasAttribute('data-await-cycle')&&!!el('overview-cache-hit')","cycle label");
+  await Ready(()=>(int)Get(panel,"RecordCount")==2,"two requests within cycle");
+  if(await Browser("el('overview-cache-hit').textContent.includes('75.0%')&&!/(剩余额度|上下文占比|剩余百分比)/.test(root.querySelector('.pt-page').innerText)")!="true")throw new Exception("cycle output");
+  await Browser("el('range').click()");
+  await Expect("!!el('range-weeklyQuota')","visible option");await Task.Delay(290);
+  using(var fs=File.Create("cycle.png"))await View.CapturePreviewAsync(CoreWebView2CapturePreviewImageFormat.Png,fs);
+  await Browser("el('range-weeklyQuota').click()");
+  File.AppendAllText(log,File.ReadAllText(Path.Combine(demo,"more.txt")));
+  await Browser("el('refresh-dashboard').click()");
+  await Ready(()=>(int)Get(panel,"RecordCount")==3,"incremental data");
+  await SelectPeriod("7d");await Ready(()=>(int)Get(panel,"RecordCount")==4,"distinct seven days");
+  await SelectPeriod("weeklyQuota");await Ready(()=>(int)Get(panel,"RecordCount")==3,"cycle after return");
+  await Browser("el('tab-5').click()");await Expect("!!el('settings-cat-general')","settings");
+  await Browser("el('tab-0').click()");await Expect("el('range-summary')?.textContent.includes('重置')&&el('range').getBoundingClientRect().width>0","restored overview");
+  Log("Menu, renewal, new data, seven days, cache and tab restore passed.");
+ }
+ static async Task Motion(Form form){
+  int frames=0;
+  var area=Area(1400,1080,0,0,351,36,1.5);
+  using(var line=(IDisposable)New("ActivityLine",area,new Action<Bitmap,int,int>((tile,x,y)=>{
+   if(y<31||tile.Height>5||tile.Width<351)throw new Exception("band too large");
+   using(var g=Graphics.FromHwnd(form.Handle))g.DrawImageUnscaled(tile,x,y);
+   frames++;
+  }))){
+   var watch=Stopwatch.StartNew();line.GetType().GetMethod("Start").Invoke(line,null);await Task.Delay(1250);
+   line.GetType().GetMethod("Stop").Invoke(line,null);watch.Stop();
+   int atStop=frames;await Task.Delay(90);
+   if(atStop!=frames||frames<15)throw new Exception("activity start/stop");
+   Log("Activity updates/sec "+Math.Round(1000d*frames/watch.Elapsed.TotalMilliseconds,1)+" (hidden surface).");
+  }
+ }
  static async Task Ready(Func<bool> test,string message,int limit=240){
   for(int i=0;i<limit;i++){if((bool)Get(panel,"Failed"))throw new Exception("WebView failed "+message);if(test())return;await Task.Delay(25);}
   throw new Exception("timeout "+message);
@@ -102,7 +159,9 @@ internal static class PopupTest {
     Log("reopen "+st.ElapsedMilliseconds);await Shot("light");
     if(await Js("document.documentElement.style.colorScheme==='light'&&!el('agy-stats-models-list')")!="true")throw new Exception("reset or theme");
     await Js("document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape'}))");await Ready(()=>(bool)Get(panel,"CloseRequested"),"escape");
-    Log("pass private child="+(!form.Visible)+" network-blocks="+Get(panel,"Denied"));rc=0;
+    Log("pass private child="+(!form.Visible)+" network-blocks="+Get(panel,"Denied"));
+    panel.Dispose();panel=null;
+    await Motion(form);await Dashboard(form);rc=0;
    }catch(Exception e){Log("failure "+e.GetBaseException().GetType().Name+" "+e.GetBaseException().Message);}
    finally{if(panel!=null)panel.Dispose();Application.ExitThread();}
   }

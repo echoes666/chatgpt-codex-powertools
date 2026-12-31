@@ -79,7 +79,7 @@ internal sealed class PanelHost : IDisposable {
   var target=Position(s);if(target==null){Dismiss();return;}
   if(page==null){
    if(now-lastFailed<2500)return;
-   try{page=new CommunityPage(host,target,"",false,true);}catch{lastFailed=now;Release();return;}
+   try{page=new CommunityPage(host,target,"",false,true);page.StatsChanged=FitToContent;}catch{lastFailed=now;Release();return;}
   }
   WantsDetails=requested&&PanelPrefs.Live.subagentTelemetry;
   if(!requested)return;
@@ -88,6 +88,14 @@ internal sealed class PanelHost : IDisposable {
    page.PrepareStats(s.light);revision=PanelPrefs.Version;activated=true;sent=null;
   }
   if(!Object.ReferenceEquals(sent,v)&&v.session!=null){page.Sample(v.session,epoch);sent=v;}
+  ShowAt(s);
+ }
+ void FitToContent(){
+  if(page==null||!requested||!activated||bar==null||page.Failed||page.CloseRequested)return;
+  if(!Sys.Visible(host)||Sys.GetForegroundWindow()!=host){Dismiss();return;}
+  try{ShowAt(bar);}catch{Dismiss();Release();}
+ }
+ void ShowAt(Spot s){
   if(!page.SessionPainted||page.StatsHeight<1)return;
   var next=Place(s,page.StatsHeight,page.StatsScale);
   if(next==null||!page.Layout(next)){Dismiss();Release();return;}

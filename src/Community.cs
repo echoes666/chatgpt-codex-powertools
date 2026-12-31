@@ -29,7 +29,7 @@ internal class PanelPrefs {
  public static readonly string Target=Path.Combine(Root,"community-display.json");
  public static int Version;
  public static PanelPrefs Live=Load();
- public static readonly string[] Presets=new[]{"current","today","24h","7d","yesterday","week","month","30d","all","custom"};
+ public static readonly string[] Presets=new[]{"current","weeklyQuota","today","24h","7d","yesterday","week","month","30d","all","custom"};
  public bool Valid(){
   return new[]{1,2,7,30}.Contains(days)&&new[]{0,15,30,60}.Contains(interval)&&Presets.Contains(defaultPage)&&
    new[]{"auto","exact","zh"}.Contains(tokenUnit)&&new[]{"system","dark","light"}.Contains(theme)&&
@@ -53,6 +53,7 @@ internal sealed class WebCommand {
  public int days{get;set;}public bool mask{get;set;}public bool estimate{get;set;}public bool cli{get;set;}public bool children{get;set;}
  public bool refresh{get;set;}public bool eventPage{get;set;} public int page{get;set;} public int rows{get;set;}
  public int height{get;set;} public double scale{get;set;}
+ public int baseVersion{get;set;}
 }
 internal sealed class PageWorker:IDisposable{
  Process process;
@@ -109,6 +110,16 @@ internal sealed class CommunityPage:IDisposable {
  public int StatsHeight{get;private set;}
  public double StatsScale{get;private set;}
  public bool SessionPainted{get;private set;}
+ public Action StatsChanged;
+ bool pendingLayout;
+ void QueueStatsLayout(){
+  if(pendingLayout||StatsChanged==null||disposed)return;
+  pendingLayout=true;
+  dispatch.BeginInvoke(new Action(()=>{
+   pendingLayout=false;
+   if(!disposed&&StatsChanged!=null)StatsChanged();
+  }));
+ }
  readonly JavaScriptSerializer serializer=new JavaScriptSerializer();
  readonly Control dispatch=new Control();
  readonly IntPtr owner;
@@ -222,8 +233,8 @@ internal sealed class CommunityPage:IDisposable {
    if(c.action=="close"){CloseRequested=true;return;}
    if(c.action=="fault"){Fault(null,"display");return;}
    if(stats){
-    if(c.action=="height"&&c.height>=60&&c.height<=4000&&c.scale>=.5&&c.scale<=5){StatsHeight=c.height;StatsScale=c.scale;}
-    if(c.action=="statsPainted"){SessionPainted=true;RecordCount=c.rows;}
+    if(c.action=="height"&&c.height>=60&&c.height<=4000&&c.scale>=.5&&c.scale<=5){StatsHeight=c.height;StatsScale=c.scale;QueueStatsLayout();}
+    if(c.action=="statsPainted"){SessionPainted=true;RecordCount=c.rows;QueueStatsLayout();}
     return;
    }
    if(c.action=="preferences"){if(c.prefs!=null&&c.prefs.Valid()&&!test)PanelPrefs.Save(c.prefs);return;}
@@ -238,7 +249,7 @@ internal sealed class CommunityPage:IDisposable {
   }catch(Exception e){Fault(e,"dispatch");}
  }
  string QueryText(WebCommand c){
-  return serializer.Serialize(new{key,preset=c.preset,days=c.days,mask=c.mask,estimate=c.estimate,children=c.children,cli=c.cli,eventPage=c.eventPage,refresh=c.refresh,progress=true,keepMemory=true});
+  return serializer.Serialize(new{key,preset=c.preset,days=c.days,mask=c.mask,estimate=c.estimate,children=c.children,cli=c.cli,eventPage=c.eventPage,refresh=c.refresh,progress=true,keepMemory=true,incremental=true,baseVersion=c.baseVersion});
  }
  void Read(string message){
   if(worker==null){

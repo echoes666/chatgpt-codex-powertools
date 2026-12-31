@@ -11,6 +11,54 @@ using System.Drawing.Text;
 using System.Windows.Forms;
 using System.Runtime.InteropServices;
 using System.Collections.Generic;
+using System.Diagnostics;
+
+// The moving light is the only animated part of the toolbar. Slide an already
+// rasterized strip under its clip, without touching the text or repositioning the HWND.
+internal sealed class ActivityLine : IDisposable {
+ readonly Timer tick=new Timer{Interval=15};
+ readonly Action<Bitmap,int,int> draw;
+ readonly Bitmap tile;
+ readonly int span,y;
+ readonly double scale;
+ readonly int revision;
+ readonly bool light;
+ readonly Color background;
+ int offset;
+ public ActivityLine(Spot s,Action<Bitmap,int,int> paint){
+  revision=PanelPrefs.Version;scale=s.scale;light=s.light;background=s.fill;
+  var prefs=PanelPrefs.Live;
+  var palette=new Rich.CardInk(light);string mode=prefs.activityColor;
+  Color ink=prefs.mono?palette.dim:mode=="purple"?palette.indigo:mode=="aurora"?palette.green:palette.blue;
+  bool spectrum=!prefs.mono&&mode=="rainbow";
+  int h=Math.Max(2,(int)Math.Ceiling(2*scale)),beam=(int)Math.Round(72*scale);
+  draw=paint;span=s.w+beam;y=s.h-h;
+  tile=new Bitmap(s.w+span,h,PixelFormat.Format32bppRgb);
+  using(var g=Graphics.FromImage(tile)){
+   g.Clear(background.IsEmpty?(light?Color.White:Color.FromArgb(54,54,54)):background);
+   using(var pen=new Pen(Color.FromArgb(52,ink),Math.Max(1,(float)scale)))
+    g.DrawLine(pen,0,h-(float)scale,tile.Width,h-(float)scale);
+   using(var gradient=new LinearGradientBrush(new Point(s.w,0),new Point(s.w+beam,0),ink,ink)){
+    gradient.InterpolationColors=new ColorBlend{Positions=new[]{0f,.33f,.67f,1f},Colors=new[]{Color.FromArgb(0,ink),spectrum?palette.indigo:ink,spectrum?palette.green:ink,Color.FromArgb(0,ink)}};
+    g.FillRectangle(gradient,s.w,0,beam,h);
+   }
+  }
+  tick.Tick+=Advance;
+ }
+ public bool Matches(Spot s){
+  return s.w==tile.Width-span&&s.h==y+tile.Height&&s.light==light&&background==s.fill&&Math.Abs(scale-s.scale)<.001&&revision==PanelPrefs.Version;
+ }
+ public void Paint(Graphics g){g.DrawImageUnscaled(tile,offset,y);}
+ void Advance(object sender,EventArgs e){
+  // Elapsed time is monotonic, so the animation never builds up a queue of late frames.
+  var phase=(Stopwatch.GetTimestamp()/(double)Stopwatch.Frequency)%2.6/2.6;
+  offset=(int)Math.Round(phase*span)-span;
+  draw(tile,offset,y);
+ }
+ public void Start(){if(!tick.Enabled){tick.Start();Advance(null,EventArgs.Empty);}}
+ public void Stop(){tick.Stop();}
+ public void Dispose(){tick.Stop();tick.Dispose();tile.Dispose();}
+}
 
 internal static class Rich {
  static readonly CultureInfo ci=CultureInfo.InvariantCulture;
@@ -102,11 +150,11 @@ internal static class Rich {
   return n.ToString(ci);
  }
  static void Activity(Graphics g,float w,float h,Values v,CardInk a){
-  if(!v.busy||!PanelPrefs.Live.showActivity)return;
+  if(!v.busy||!PanelPrefs.Live.showActivity||PanelPrefs.Live.motion)return;
   string mode=PanelPrefs.Live.activityColor;
   Color c=mode=="aurora"?a.green:mode=="purple"?a.indigo:a.blue;
   if(PanelPrefs.Live.mono)c=a.dim;
-  float phase=PanelPrefs.Live.motion?(float)((DateTime.UtcNow.TimeOfDay.TotalSeconds%2.6)/2.6):.5f;
+  const float phase=.5f;
   using(var pen=new Pen(Color.FromArgb(52,c),1))g.DrawLine(pen,0,h-1,w,h-1);
   float x=(w+72)*phase-72;
   using(var br=new LinearGradientBrush(new PointF(x,h),new PointF(x+70,h),Color.Transparent,c)){

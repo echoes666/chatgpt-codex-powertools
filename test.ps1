@@ -21,10 +21,11 @@ try{
  & $node --no-warnings (Join-Path $tests 'broker.mjs') $package
  if($LASTEXITCODE){throw 'Broker tests failed.'}
  if(!$NoView){
-  foreach($name in 'CodexMeterBar.exe','Microsoft.Web.WebView2.Core.dll','WebView2Loader.dll'){
+  foreach($name in 'CodexMeterBar.exe','Microsoft.Web.WebView2.Core.dll','WebView2Loader.dll','node-runtime.txt'){
    Copy-Item -LiteralPath (Join-Path $package $name) -Destination $dir
   }
   Copy-Item -LiteralPath (Join-Path $package 'PowerTools') -Destination $dir -Recurse
+  Get-ChildItem -LiteralPath $package -File -Filter '*.mjs' |Copy-Item -Destination $dir
   $fx=Join-Path $env:windir 'Microsoft.NET\Framework64\v4.0.30319'
   $exe=Join-Path $dir 'PopupSpec.exe'
   & "$fx\csc.exe" /nologo /codepage:65001 /utf8output /target:winexe /platform:x64 /optimize+ "/win32manifest:$PSScriptRoot\src\inline.manifest" /reference:System.Drawing.dll /reference:System.Windows.Forms.dll /reference:System.Web.Extensions.dll "/reference:$dir\Microsoft.Web.WebView2.Core.dll" "/out:$exe" "$tests\PopupSpec.cs"
@@ -32,6 +33,9 @@ try{
   $sample=& $node --no-warnings "$tests\fixture.mjs" $package
   if($LASTEXITCODE){throw 'Fixture failed.'}
   [IO.File]::WriteAllText("$dir\fixture.json",$sample,[Text.UTF8Encoding]::new($false))
+  $demo=& $node --no-warnings "$tests\fixture.mjs" $package --dashboard
+  if($LASTEXITCODE -or [IO.Path]::GetDirectoryName($demo) -ne $dir){throw 'Isolated dashboard fixture failed.'}
+  $env:CODEX_HOME=$demo
   $proc=Start-Process -FilePath $exe -WorkingDirectory $dir -WindowStyle Hidden -PassThru
   if(!$proc.WaitForExit(46000)){throw 'Popup test timed out.'}
   Get-Content -LiteralPath "$dir\check.txt" -Encoding utf8

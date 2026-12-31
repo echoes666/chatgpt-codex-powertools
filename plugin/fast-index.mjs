@@ -74,8 +74,8 @@ function pool(jobs,now){
  });
 }
 export async function fastSet(opt={},now=Date.now(),progress=()=>{}){
- const range=Number.isInteger(opt.range)&&opt.range>=0&&opt.range<=8?opt.range:1;
- const {from,to}=period(range,now),key=range===0?opt.key:'';
+ const range=Number.isInteger(opt.range)&&opt.range>=0&&opt.range<=9?opt.range:1;
+ const {from,to,resetAt}=period(range,now),key=range===0?opt.key:'';
  // Recheck scope and canonical paths on every open, even if an in-memory index exists.
  const files=filesFor(range,key,now,from,to),seen=new Set(),entries=new Map(),origins=new Map(),pending=[],next=new Map(),items=[];
  const ready=new Map();let missing=0,empty=0,broken=0,totalBytes=0,hits=0,retained=0;
@@ -124,5 +124,5 @@ export async function fastSet(opt={},now=Date.now(),progress=()=>{}){
  }
  items.sort((a,b)=>b.at-a.at);
  if(range!==0)memo=next;
- return {range,key,now,from,to,missing,broken,empty,items,origins,hits,scanned:pending.length,lanes};
+ return {range,key,now,from,to,resetAt,missing,broken,empty,items,origins,hits,scanned:pending.length,lanes};
 }

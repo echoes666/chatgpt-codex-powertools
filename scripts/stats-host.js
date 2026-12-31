@@ -37,6 +37,7 @@ function display(msg){
  root.render(h(Session,{data,key:seq}));
 }
 function applyTheme(msg){
+ host.toggleAttribute('data-motion',options.motion!==false);
  document.documentElement.style.colorScheme=options.theme==='light'?'light':options.theme==='dark'?'dark':msg.light?'light':'dark';
  host.toggleAttribute('data-native',!!options.systemFont);host.toggleAttribute('data-compact',!!options.compact);
 }

@@ -185,7 +185,7 @@ internal sealed class ConfigPT{
  static string FilePath{get{return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"Programs","CodexTokenMeter","display-preferences.json");}}
  public static ConfigPT Load(){
   try{if(File.Exists(FilePath)&&new FileInfo(FilePath).Length<2048){var q=new JavaScriptSerializer().Deserialize<ConfigPT>(File.ReadAllText(FilePath));
-   if(q!=null&&q.start>=0&&q.start<=4&&q.theme>=0&&q.theme<=2)return q;}}catch{}return new ConfigPT();
+   if(q!=null&&q.start>=0&&q.start<=5&&q.theme>=0&&q.theme<=2)return q;}}catch{}return new ConfigPT();
  }
  public bool Save(){
   try{File.WriteAllText(FilePath,new JavaScriptSerializer().Serialize(this),new UTF8Encoding(false));return true;}catch{return false;}
@@ -205,13 +205,13 @@ internal sealed class BoardView {
  public float width,height;
  public readonly List<Hit> regions=new List<Hit>();
  public static string[] titles={"概览","请求事件","错误事件","设置"};
- public static string[] ranges={"当前会话","今天","昨天","近 7 天","近 30 天"};
+ public static string[] ranges={"当前会话","今天","昨天","近 7 天","近 30 天","本次周期"};
  public static string[] sources={"全部来源","桌面","命令行","子任务","其他来源"};
  public static string[] filters={"全部请求","命中低于 50%","有速度样本","含推理输出"};
  public static string[] themes={"跟随应用","浅色","深色"};
  public BoardView(ConfigPT cfg){prefs=cfg;range=cfg.start;}
  public string Request(bool refresh){
-  return new JavaScriptSerializer().Serialize(new{range,key,source,model,page,take,errors=tab==2,filter=tab==1?filter:0,bucket=tab==1?bucket:0,reverse,estimate=prefs.estimate,refresh,progress=true});
+  return new JavaScriptSerializer().Serialize(new{range=range==5?9:range,key,source,model,page,take,errors=tab==2,filter=tab==1?filter:0,bucket=tab==1?bucket:0,reverse,estimate=prefs.estimate,refresh,progress=true});
  }
  public void Set(BoardData d){
   data=d;busy=false;progress=of=0;if(!d.ok)return;
@@ -361,7 +361,7 @@ internal sealed class Dash {
   else {
    Filters();
    if(d==null||!d.ok){
-    string msg=v.busy?"正在读取本机用量":d!=null&&d.error=="NO_THREAD"?"当前页面无法唯一匹配对话":d!=null&&d.error=="MULTI_SCOPE"?"存在多个档案，已停止合并": "暂时无法读取用量记录";
+    string msg=v.busy?"正在读取本机用量":d!=null&&d.error=="NO_WEEK"?"尚无有效的本次周期记录":d!=null&&d.error=="NO_THREAD"?"当前页面无法唯一匹配对话":d!=null&&d.error=="MULTI_SCOPE"?"存在多个档案，已停止合并": "暂时无法读取用量记录";
     T(msg,X,H*.39f,B,40,17,c.main,1,true);
     if(v.busy){
      float xx=W/2-125;Rich.Box(g,c.line,xx,H*.39f+51,250,5,2.5f);
@@ -567,7 +567,7 @@ internal sealed class Dash {
    T(hints[j],X+18,row+h/2+3,j==1?Math.Max(153,B-438):B-256,20,11.4f,c.dim,0,false,true);
    if(j<=1){
     var arr=j==0?BoardView.themes:BoardView.ranges;
-    float cw=j==0?75:Math.Min(78,(B-196)/5);
+    float cw=j==0?75:Math.Min(78,(B-196)/arr.Length);
     for(int i=0;i<arr.Length;i++)Btn((j==0?"theme:":"initial:")+i,arr[i],R-17-cw*(arr.Length-i),row+(h-27)/2,cw-3,27,(j==0?v.prefs.theme:v.prefs.start)==i,false,true);
    }else{
     bool active=j==2?v.prefs.auto:j==3?v.prefs.shortNum:v.prefs.estimate;

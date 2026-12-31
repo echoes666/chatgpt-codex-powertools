@@ -21,8 +21,8 @@ using Pt=System.Drawing.Point;
 using Timer=System.Windows.Forms.Timer;
 using Path=System.IO.Path;
 
-[assembly:System.Reflection.AssemblyVersion("1.3.0.0")]
-[assembly:System.Reflection.AssemblyFileVersion("1.3.0.0")]
+[assembly:System.Reflection.AssemblyVersion("1.3.1.0")]
+[assembly:System.Reflection.AssemblyFileVersion("1.3.1.0")]
 internal static class RuntimePath {
  public static readonly string Node=Resolve();
  static string Resolve(){
@@ -253,6 +253,7 @@ internal sealed class Strip: NativeWindow,IDisposable {
  public static readonly int route=1;
  public Action<int,int> Tap;
  Bitmap opaque;
+ ActivityLine activity;
  const int WS_CHILD=0x40000000,WS_DISABLED=0x08000000,WS_CLIPSIBLINGS=0x04000000;
  const int WS_EX_LAYERED=0x80000,WS_EX_NOACTIVATE=0x8000000,WS_EX_NOPARENTNOTIFY=4,WS_EX_TRANSPARENT=32;
  readonly IntPtr host;
@@ -269,7 +270,7 @@ internal sealed class Strip: NativeWindow,IDisposable {
  }
  protected override void WndProc(ref Message m){
   if(m.Msg==0xf&&opaque!=null){
-   base.WndProc(ref m);using(var g=Graphics.FromHwnd(Handle))g.DrawImageUnscaled(opaque,0,0);return;
+   base.WndProc(ref m);PaintBar();return;
   }
   if(m.Msg==0x84){m.Result=new IntPtr(1);return;}
   if(m.Msg==0x201){long xy=m.LParam.ToInt64();if(Tap!=null)Tap((int)(xy&0xffff),(int)((xy>>16)&0xffff));return;}
@@ -278,7 +279,25 @@ internal sealed class Strip: NativeWindow,IDisposable {
   if(m.Msg==0x10){Hide();return;}
   base.WndProc(ref m);
  }
- public void Hide(){if(Handle!=IntPtr.Zero&&Sys.IsWindowVisible(Handle))Sys.ShowWindow(Handle,0);}
+ void PaintBar(){
+  using(var g=Graphics.FromHwnd(Handle)){
+   g.DrawImageUnscaled(opaque,0,0);if(activity!=null)activity.Paint(g);
+  }
+ }
+ void DropLight(){if(activity!=null){activity.Dispose();activity=null;}}
+ void DrawBand(Bitmap tile,int x,int y){
+  if(Handle==IntPtr.Zero||!Sys.IsWindowVisible(Handle)||Sys.GetForegroundWindow()!=host){DropLight();return;}
+  try{using(var g=Graphics.FromHwnd(Handle))g.DrawImageUnscaled(tile,x,y);}catch{DropLight();}
+ }
+ public void SetLight(Spot s,bool active){
+  if(!active){
+   if(activity!=null){DropLight();if(opaque!=null&&Sys.IsWindowVisible(Handle))PaintBar();}
+   return;
+  }
+  if(activity!=null&&activity.Matches(s))return;
+  DropLight();activity=new ActivityLine(s,DrawBand);activity.Start();
+ }
+ public void Hide(){DropLight();if(Handle!=IntPtr.Zero&&Sys.IsWindowVisible(Handle))Sys.ShowWindow(Handle,0);}
  public bool Display(Spot s,Bitmap bmp,bool parked=false){
   if((!Sys.Visible(host)&&!(parked&&Sys.IsIconic(host)))||!Sys.IsWindow(Handle))return false;
   {
@@ -287,13 +306,14 @@ internal sealed class Strip: NativeWindow,IDisposable {
    if(bmp.Width!=s.w||bmp.Height!=s.h){Hide();return false;}
    using(var g=Graphics.FromImage(opaque)){g.Clear(s.fill);g.DrawImageUnscaled(bmp,0,0);}
    if(!Sys.SetWindowPos(Handle,IntPtr.Zero,s.x,s.y,s.w,s.h,0x10|0x40|0x200))return false;
-   using(var g=Graphics.FromHwnd(Handle))g.DrawImageUnscaled(opaque,0,0);
+   if(activity!=null&&!activity.Matches(s))DropLight();
+   PaintBar();
    Sys.Box rect;var origin=Sys.Origin(host);Sys.GetWindowRect(Handle,out rect);
    if(Math.Abs(rect.left-origin.X-s.x)>2||Math.Abs(rect.top-origin.Y-s.y)>2||rect.Width!=s.w||rect.Height!=s.h){Hide();return false;}
    return true;
   }
  }
- public void Dispose(){if(Handle!=IntPtr.Zero){Hide();DestroyHandle();}if(opaque!=null){opaque.Dispose();opaque=null;}}
+ public void Dispose(){DropLight();if(Handle!=IntPtr.Zero){Hide();DestroyHandle();}if(opaque!=null){opaque.Dispose();opaque=null;}}
 }
 
 internal sealed class Packet {
@@ -317,7 +337,6 @@ internal sealed class BarApp : IDisposable {
  Packet displayed;
  Strip bar;
  int barPrefs=-1;
- long nextGlow;
  uint pid;
  public int exit=0;
  public BarApp(IntPtr h){
@@ -379,18 +398,19 @@ internal sealed class BarApp : IDisposable {
    if(!PanelPrefs.Live.enabled||p==null||p.status!="ready"||now-p.arrived>5000||(!Sys.Visible(host)||!Sys.GetClientRect(host,out client)||client.Width!=p.spot.cw||client.Height!=p.spot.ch)){
     if(bar!=null)bar.Hide();panels.Dismiss();displayed=null;return;
    }
-   bool redraw=barPrefs!=PanelPrefs.Version||(p.data.busy&&PanelPrefs.Live.motion&&PanelPrefs.Live.showActivity&&Sys.GetForegroundWindow()==host&&now>=nextGlow);
+   bool redraw=barPrefs!=PanelPrefs.Version;
    if(!Object.ReferenceEquals(p,displayed)||redraw){
     var s=p.spot;var d=p.data;
     if(bar==null||!Sys.IsWindow(bar.Handle)){
      bar=new Strip(host);panels.Attach(bar);
     }
     if(redraw||displayed==null||!s.Same(displayed.spot)||!Object.ReferenceEquals(displayed.data,d)||!Sys.IsWindowVisible(bar.Handle)){
-     nextGlow=now+105;barPrefs=PanelPrefs.Version;
+     barPrefs=PanelPrefs.Version;
      using(var b=Rich.Toolbar(s,d))if(!bar.Display(s,b)){bar.Hide();panels.Dismiss();return;}
     }
     displayed=p;
    }
+   if(bar!=null)bar.SetLight(p.spot,p.data.busy&&PanelPrefs.Live.motion&&PanelPrefs.Live.showActivity&&Sys.GetForegroundWindow()==host);
    if(sidebar.ProtectPopup)panels.Dismiss();else panels.Tick(p.spot,p.data);
   }catch{
    if(bar!=null)bar.Hide();panels.Dismiss();displayed=null;

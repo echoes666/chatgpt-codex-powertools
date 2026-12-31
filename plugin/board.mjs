@@ -4,6 +4,7 @@ import {dbFor,approvedFile,catalog,queryStarts,readFileEvents,rowsFrom,getSample
 import {createInterface} from 'node:readline';
 import {createHash} from 'node:crypto';
 import {basename} from 'node:path';
+import {openSync,closeSync,fstatSync,readSync} from 'node:fs';
 import {pathToFileURL} from 'node:url';
 import {summarizeSpeedSamples,resolveReqCacheHit} from './powertools.mjs';
 const cache=new Map(), displayed=new Map();
@@ -14,7 +15,48 @@ const pct=(n,c)=>n>0&&Number.isFinite(c)&&n>=c&&c>=0?resolveReqCacheHit({inputTo
 const bound=(x,max,def=0)=>Number.isInteger(x)&&x>=0&&x<=max?x:def;
 const src=r=>r.source==='vscode'||r.source==='appServer'?1:r.source==='cli'||r.source==='exec'?2:/thread_spawn|subagent/.test(r.source||'')?3:4;
 export {filesFor,src};
+const WEEK=10080*60000;
+// Only the reset boundary is needed. Never expose a plan, balance or remaining percentage.
+// Codex can place a weekly bucket in either slot. A calendar week is not a substitute.
+export function currentWeek(now=Date.now()){
+ const candidates=filesFor(9,'',now,now-WEEK,now)
+  .filter(f=>f.source==='appServer'||f.source==='vscode'||f.source==='cli'||f.source==='exec').slice(0,24);
+ let at=-1,resetAt=0;
+ for(const f of candidates){
+  let fd;
+  try{
+   const file=approvedFile(f.rollout_path);
+   if(!file||file.endsWith('.zst'))continue;
+   fd=openSync(file,'r');
+   const size=fstatSync(fd).size,base=Math.max(0,size-524288);
+   const bytes=Buffer.allocUnsafe(size-base);
+   const n=readSync(fd,bytes,0,bytes.length,base);
+   let end=bytes.lastIndexOf(10,n-1);
+   while(end>=0){
+    const prev=end>0?bytes.lastIndexOf(10,end-1):-1,begin=prev+1;
+    if(prev<0&&base>0)break;
+    const length=end-begin;
+    end=prev;
+    if(length<48||length>65536)continue;
+    const buf=bytes.subarray(begin,begin+length);
+    if(!buf.includes('"rate_limits"')||!buf.includes('"token_count"'))continue;
+    let rec;try{rec=JSON.parse(buf.toString('utf8'))}catch{continue}
+    const t=Date.parse(rec.timestamp),rl=rec.payload?.rate_limits;
+    if(rec.type!=='event_msg'||rec.payload?.type!=='token_count'||rl?.limit_id!=='codex'||!Number.isFinite(t)||t>now||t<at)continue;
+    for(const bucket of [rl.primary,rl.secondary]){
+     if(bucket?.window_minutes!==10080||!Number.isSafeInteger(bucket.resets_at))continue;
+     const until=bucket.resets_at*1000;
+     if(!Number.isSafeInteger(until)||until<=now||until-WEEK>t)continue;
+     resetAt=t===at&&until!==resetAt?0:until;at=t;
+    }
+   }
+  }catch{}finally{if(fd!=null)closeSync(fd)}
+ }
+ if(!resetAt)throw Error('NO_WEEK');
+ return {from:resetAt-WEEK,to:now,resetAt};
+}
 export function period(range,now){
+ if(range===9)return currentWeek(now);
  const start=new Date(now);start.setHours(0,0,0,0);const today=+start;
  if(range===0||range===5)return {from:0,to:now};
  if(range===6){start.setDate(1);return {from:+start,to:now}}
@@ -42,8 +84,8 @@ function filesFor(range,key,now,from,to){
 }
 let previous;
 export function loadSet(opt,now=Date.now(),progress=()=>{}){
- const range=bound(opt.range,8,1),key=range===0?opt.key:'';
- const {from,to}=period(range,now);
+ const range=bound(opt.range,9,1),key=range===0?opt.key:'';
+ const {from,to,resetAt}=period(range,now);
  if(!opt.refresh&&previous&&previous.range===range&&previous.key===key&&previous.from===from&&now-previous.now<60000)return previous;
  const files=filesFor(range,key,now,from,to),seen=new Set(),items=[],origins=new Map();
  let missing=0,empty=0,broken=0,scanned=0,log,latest=0;
@@ -71,7 +113,7 @@ export function loadSet(opt,now=Date.now(),progress=()=>{}){
  }finally{log?.close()}
  items.sort((a,b)=>b.at-a.at);
  if(cache.size>700){for(const f of cache.keys()){if(cache.size<=500)break;cache.delete(f)}}
- previous={range,key,now,from,to,missing,broken,empty,items,origins};
+ previous={range,key,now,from,to,resetAt,missing,broken,empty,items,origins};
  return previous;
 }
 const make=()=>({n:0,total:0,input:0,cached:0,output:0,reason:0,measured:0,estimates:0,ms:0,out:0,peak:null,errors:0,retries:0,unclassified:false});
@@ -139,6 +181,6 @@ if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href){
   try{
    if(text.length>1200)throw Error('invalid');const opt=JSON.parse(text.replace(/^\ufeff/,''));
    const set=loadSet(opt,Date.now(),opt.progress?out:()=>{});out(report(set,opt))
-  }catch(e){out({ok:false,error:['NO_INDEX','NO_THREAD','MULTI_SCOPE'].includes(e?.message)?e.message:'READ_ERROR'})}
+  }catch(e){out({ok:false,error:['NO_INDEX','NO_THREAD','MULTI_SCOPE','NO_WEEK'].includes(e?.message)?e.message:'READ_ERROR'})}
  }
 }
