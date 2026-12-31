@@ -21,8 +21,8 @@ using Pt=System.Drawing.Point;
 using Timer=System.Windows.Forms.Timer;
 using Path=System.IO.Path;
 
-[assembly:System.Reflection.AssemblyVersion("1.4.1.0")]
-[assembly:System.Reflection.AssemblyFileVersion("1.4.1.0")]
+[assembly:System.Reflection.AssemblyVersion("1.4.2.0")]
+[assembly:System.Reflection.AssemblyFileVersion("1.4.2.0")]
 internal static class RuntimePath {
  public static readonly string Node=Resolve();
  static string Resolve(){
@@ -132,6 +132,7 @@ internal sealed class Spot {
  public double scale;
  public string titleKey;
  public bool light;public Color fill=Color.FromArgb(54,54,54);
+ public Spot Copy(){return (Spot)MemberwiseClone();}
  public bool Same(Spot o){return o!=null&&x==o.x&&y==o.y&&w==o.w&&h==o.h&&Math.Abs(scale-o.scale)<.0001&&titleKey==o.titleKey&&fill.ToArgb()==o.fill.ToArgb()&&accent.ToArgb()==o.accent.ToArgb();}
 }
 internal static class Locate {
@@ -229,18 +230,26 @@ internal static class Locate {
   }
   if((!parked&&(!Sys.Visible(host)||Sys.Origin(host)!=origin))||key!=Digest(page.Current.Name))return null;
   pick.fill=light;
-  if(!parked&&!pick.frameCovered&&Sys.GetForegroundWindow()==host){
-   int gapLeft=pick.x+pick.w,gapRight=pick.rightBoundary;
-   if(gapRight-gapLeft>=2){
-    var fill=Sys.NativePixel(host,origin.X+(gapLeft+gapRight)/2,origin.Y+pick.y+pick.h/2-(int)Math.Round(4*pick.scale));
-    if(!fill.IsEmpty)pick.fill=fill;
-   }
-   if(BeamPalette.Inside(pick)){
-    var x=origin.X+pick.swatchX;var y=origin.Y+pick.swatchY;
-    pick.accent=BeamPalette.Swatch(Sys.NativePixel(host,x-1,y),Sys.NativePixel(host,x,y),Sys.NativePixel(host,x+1,y),pick.fill);
-   }
-  }
   pick.light=BeamPalette.IsLight(pick.fill);
+  return parked?pick:SampleAppearance(host,pick,origin,false);
+ }
+ // On a theme notification recheck just the previously validated native gap.
+ // A notification is only a hint: the application can override the OS theme.
+ public static Spot SampleAppearance(IntPtr host,Spot spot,Pt origin,bool quick){
+  if(spot.frameCovered||Sys.GetForegroundWindow()!=host)return spot;
+  int gapLeft=spot.x+spot.w,gapRight=spot.rightBoundary;
+  if(gapRight-gapLeft<2)return spot;
+  var fill=Sys.NativePixel(host,origin.X+(gapLeft+gapRight)/2,origin.Y+spot.y+spot.h/2-(int)Math.Round(4*spot.scale));
+  if(quick&&(fill.IsEmpty||fill.ToArgb()==spot.fill.ToArgb()))return spot;
+  var pick=quick?spot.Copy():spot;
+  if(!fill.IsEmpty)pick.fill=fill;
+  pick.light=BeamPalette.IsLight(pick.fill);
+  if(quick&&pick.light!=spot.light)pick.accent=Color.Empty;
+  if(BeamPalette.Inside(pick)){
+   var x=origin.X+pick.swatchX;var y=origin.Y+pick.swatchY;
+   var accent=BeamPalette.Swatch(Sys.NativePixel(host,x-1,y),Sys.NativePixel(host,x,y),Sys.NativePixel(host,x+1,y),pick.fill);
+   if(!accent.IsEmpty)pick.accent=accent;
+  }
   return pick;
  }
  public static Spot Layout(double left,double right,double mid,double rowHeight,double scale,int cw,int ch){
@@ -390,6 +399,9 @@ internal sealed class BarApp : IDisposable {
  readonly ManualResetEvent stop=new ManualResetEvent(false);
  readonly Thread watch;
  readonly Stopwatch time=Stopwatch.StartNew();
+ long themeUntil;
+ bool themeSubscribed;
+ Packet quickBase,quickResult;
  volatile Packet frame;
  Packet displayed;
  Strip bar;
@@ -399,10 +411,24 @@ internal sealed class BarApp : IDisposable {
  public BarApp(IntPtr h){
   quit=new EventWaitHandle(false,EventResetMode.ManualReset,@"Local\CodexMeterBar_Inline_1_stop");
   host=h;panels=new PanelHost(h);beam=new BeamHost(h);sidebar=new Sidebar(h);Sys.GetWindowThreadProcessId(h,out pid);
+  beam.ThemeHint=CheckAppearance;
+  try{Microsoft.Win32.SystemEvents.UserPreferenceChanged+=AppearanceChanged;themeSubscribed=true;}catch{}
   Sys.SetThreadDpiAwarenessContext(Sys.GetWindowDpiAwarenessContext(host));
   watch=new Thread(MainRead){Name="Codex usage layout",IsBackground=true};
   watch.SetApartmentState(ApartmentState.MTA);watch.Start();
   ticker.Tick+=OnTick;ticker.Start();
+ }
+ void AppearanceChanged(object sender,Microsoft.Win32.UserPreferenceChangedEventArgs e){CheckAppearance();}
+ void CheckAppearance(){Interlocked.Exchange(ref themeUntil,time.ElapsedMilliseconds+2000);}
+ Packet RefreshPalette(Packet current,long now){
+  if(now>=Interlocked.Read(ref themeUntil)||current.spot.frameCovered||sidebar.ProtectPopup||
+     now-current.arrived>850||Sys.GetForegroundWindow()!=host){
+   quickBase=quickResult=null;return current;
+  }
+  if(!Object.ReferenceEquals(quickBase,current)){quickBase=current;quickResult=current;}
+  var updated=Locate.SampleAppearance(host,quickResult.spot,Sys.Origin(host),true);
+  if(updated!=quickResult.spot)quickResult=new Packet{nav=current.nav,arrived=current.arrived,status=current.status,spot=updated,data=current.data};
+  return quickResult;
  }
  void MainRead(){
   Reader worker=null;string lastKey=null;bool hadAgents=false,navPosted=false;int warmTicks=0;
@@ -458,6 +484,7 @@ internal sealed class BarApp : IDisposable {
    if(!PanelPrefs.Live.enabled||p==null||p.status!="ready"||now-p.arrived>5000||(!Sys.Visible(host)||!Sys.GetClientRect(host,out client)||client.Width!=p.spot.cw||client.Height!=p.spot.ch)){
     if(bar!=null)bar.Hide();beam.Hide();panels.Dismiss();displayed=null;return;
    }
+   p=RefreshPalette(p,now);
    bool redraw=barPrefs!=PanelPrefs.Version;
    if(!Object.ReferenceEquals(p,displayed)||redraw){
     var s=p.spot;var d=p.data;
@@ -477,6 +504,7 @@ internal sealed class BarApp : IDisposable {
   }
  }
  public void Dispose(){
+  if(themeSubscribed)Microsoft.Win32.SystemEvents.UserPreferenceChanged-=AppearanceChanged;
   ticker.Stop();ticker.Dispose();quit.Dispose();stop.Set();beam.Dispose();sidebar.Dispose();panels.Dispose();if(bar!=null)bar.Dispose();
   if(watch.Join(2000))stop.Dispose();
  }

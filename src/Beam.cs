@@ -127,6 +127,7 @@ internal sealed class BeamHost : IDisposable {
  bool running,visible;
  public CommunityPage Page{get{return page;}}
  public bool Visible{get{return visible;}}
+ public Action ThemeHint;
  public BeamHost(IntPtr owner,bool isolated=false){this.owner=owner;test=isolated;}
  public static int Padding(PanelPrefs prefs){
   return Math.Max(6,(int)Math.Ceiling(4.4*prefs.beamThickness/100+1.6));
@@ -176,7 +177,10 @@ internal sealed class BeamHost : IDisposable {
   if(area!=null&&area.titleKey!=next.titleKey)Hide();
   if(!busy&&!visible)return false;
   try{
-   if(page==null)page=new CommunityPage(owner,next,"",test,false,true);
+   if(page==null){
+    page=new CommunityPage(owner,next,"",test,false,true);
+    page.ThemeHint=ThemeHint;
+   }
    if(page.Failed||!page.Layout(next))throw new InvalidOperationException("beam surface");
    if(busy)lastUsed=now;
    if(!page.IsReady)return false;

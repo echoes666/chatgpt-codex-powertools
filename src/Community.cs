@@ -113,6 +113,7 @@ internal sealed class CommunityPage:IDisposable {
  readonly bool beam;
  BeamSurface composited;
  public string BeamKind{get;private set;}
+ public Action ThemeHint;
  public int StatsHeight{get;private set;}
  public double StatsScale{get;private set;}
  public bool SessionPainted{get;private set;}
@@ -240,6 +241,7 @@ internal sealed class CommunityPage:IDisposable {
    if(c==null)return;
    if(beam){
     if(c.action=="ready")ready=true;
+    if(c.action=="themeHint"&&ThemeHint!=null)ThemeHint();
     if(c.action=="canvas"||c.action=="vector")BeamKind=c.action;
     if(c.action=="fault")Fault(null,"beam");
     return;

@@ -174,11 +174,13 @@ internal static class BeamSpec {
     if((bool)Get(page,"Failed"))throw new Exception("paint "+Get(page,"Problem"));
     Log("engine "+Get(page,"BeamKind")+" "+await Js("({ready:document.readyState,visible:!document.hidden,scale:devicePixelRatio,name:c?.localName,width:c?.width?.baseVal?.value||c?.width,height:c?.height?.baseVal?.value||c?.height,palette:c?.dataset.palette})"));
     Require(await Js("c?.dataset.active==='true'&&!!c.getBoundingClientRect().width")=="true","no working beam");
-    await Js("(()=>{window.checkTimes=[];if(c.localName==='canvas'){const gl=c.getContext('webgl'),draw=gl.drawArrays.bind(gl);gl.drawArrays=(...args)=>{if(checkTimes.length<1200)checkTimes.push(performance.now());return draw(...args)}}return true})()");
+    await Js("(()=>{window.checkTimes=[];window.vsyncs=0;window.tracking=true;if(c.localName==='canvas'){const gl=c.getContext('webgl'),draw=gl.drawArrays.bind(gl);gl.drawArrays=(...args)=>{if(tracking)checkTimes.push(performance.now());return draw(...args)};const sample=()=>{if(tracking){vsyncs++;requestAnimationFrame(sample)}};requestAnimationFrame(sample)}return true})()");
     await Capture("beam-a");await Task.Delay(720);await Capture("beam-b");await Task.Delay(710);await Capture("beam-c");await Task.Delay(670);await Capture("beam-d");
     if(await Js("c.localName==='canvas'")=="true"){
-     Log("WebGL draws "+await Js("({frames:checkTimes.length,spanMs:Math.round(checkTimes.at(-1)-checkTimes[0]),drawsPerSecond:Math.round((checkTimes.length-1)*1000/(checkTimes.at(-1)-checkTimes[0]))})"));
+     await Js("window.tracking=false");
+     Log("WebGL draws "+await Js("({frames:checkTimes.length,animationFrames:vsyncs,spanMs:Math.round(checkTimes.at(-1)-checkTimes[0]),drawsPerSecond:Math.round((checkTimes.length-1)*1000/(checkTimes.at(-1)-checkTimes[0]))})"));
      Require(await Js("checkTimes.length>=3")=="true","stalled renderer");
+     Require(await Js("vsyncs>=3&&Math.abs(checkTimes.length-vsyncs)<=2")=="true","skipped browser animation frames");
      CheckFrames();
     }
     await ThemeChecks(prefs,box);

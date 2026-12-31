@@ -28,7 +28,9 @@ if(!beam.includes('function ComposerWorkingBeam(')||!beam.includes('function ini
    !beam.includes('const BEAM_FRAG_SRC')||!beam.includes('const isFocused = () => document.hasFocus?.() !== false;'))throw Error('Unsupported beam source');
 const host=readFileSync(new URL('beam-host.js',import.meta.url),'utf8');
 const adapted=beam.replace('const isFocused = () => document.hasFocus?.() !== false;','const isFocused = () => !document.hidden;')
- .replace('[frame, active, box.w, box.h, box.r, paletteKey, quotaTone]','[frame, active, box.w, box.h, box.r, paletteKey, quotaTone, state?.colorKey]')
+ // Upload new palette values on the next draw, without restarting the upstream
+ // animation effect (which would reset its clock for the first tinted frame).
+ .replace('let paletteChanged = false;', 'if (st.currentColorKey !== state?.colorKey) { count = 0; st.currentColorKey = state?.colorKey; }\n          let paletteChanged = false;')
  .replace(/stopColor: toHex\((cols\[[^\]]+\])\)/g,'stopColor: toHex($1), stopOpacity: Math.min(1, ($1[3] ?? 1) * 1.9)')
  .replace('Math.min(2, Math.max(1, globalThis.devicePixelRatio || 1))','Math.min(4, Math.max(.5, state?.scale || globalThis.devicePixelRatio || 1))');
 if(!adapted.includes('state?.colorKey')||(adapted.match(/stopOpacity: Math.min/g)||[]).length!==3)throw Error('Theme binding failed');

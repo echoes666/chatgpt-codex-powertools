@@ -4,19 +4,10 @@ const bridge=window.chrome?.webview;
 const send=value=>bridge?.postMessage(JSON.stringify(value));
 const frame=document.getElementById('frame');
 const root=createRoot(frame);
-let previous=0,state=null,lastKind='';
-const motion={
- active:true,
- requestFrame(callback){
-  let id;
-  const tick=t=>{
-   if(t-previous<1000/144-.55){id=requestAnimationFrame(tick);return}
-   previous=t;callback(t);
-  };
-  id=requestAnimationFrame(tick);
-  return ()=>cancelAnimationFrame(id);
- }
-};
+let state=null,lastKind='';
+// As in AGY on Windows, use the browser's own animation frame clock.
+// The native host already suspends the surface when it is covered or inactive.
+const motion=null;
 function draw(){
  const p=state;
  if(!p||innerWidth<20||innerHeight<20)return;
@@ -51,8 +42,9 @@ changes.observe(frame,{childList:true});
 bridge?.addEventListener('message',e=>{
  const data=e.data;
  if(data?.type==='beam'){state=data;draw()}
- if(data?.type==='suspend'){state=null;root.render(null);lastKind='';previous=0}
+ if(data?.type==='suspend'){state=null;root.render(null);lastKind=''}
 });
+window.matchMedia?.('(prefers-color-scheme: dark)').addEventListener('change',()=>send({action:'themeHint'}));
 window.addEventListener('resize',draw);
 window.addEventListener('error',()=>send({action:'fault'}));
 window.addEventListener('load',()=>send({action:'ready'}));
