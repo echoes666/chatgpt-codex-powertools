@@ -21,8 +21,8 @@ using Pt=System.Drawing.Point;
 using Timer=System.Windows.Forms.Timer;
 using Path=System.IO.Path;
 
-[assembly:System.Reflection.AssemblyVersion("1.4.0.0")]
-[assembly:System.Reflection.AssemblyFileVersion("1.4.0.0")]
+[assembly:System.Reflection.AssemblyVersion("1.4.1.0")]
+[assembly:System.Reflection.AssemblyFileVersion("1.4.1.0")]
 internal static class RuntimePath {
  public static readonly string Node=Resolve();
  static string Resolve(){
@@ -81,6 +81,16 @@ internal static class Sys {
  public static Pt Origin(IntPtr h){Pt p=Pt.Empty;ClientToScreen(h,ref p);return p;}
  public static string Kind(IntPtr h){var s=new StringBuilder(128);GetClassName(h,s,128);return s.ToString();}
  public static bool OnHost(IntPtr host,int x,int y){var w=WindowFromPoint(new Pt(x,y));return w==host||GetAncestor(w,2)==host;}
+ // Read only native control surfaces, never one of our own layered children.
+ public static Color NativePixel(IntPtr host,int x,int y){
+  if(GetForegroundWindow()!=host)return Color.Empty;
+  var w=WindowFromPoint(new Pt(x,y));
+  if(w==IntPtr.Zero||(w!=host&&GetAncestor(w,2)!=host))return Color.Empty;
+  uint owner,under;
+  GetWindowThreadProcessId(host,out owner);GetWindowThreadProcessId(w,out under);
+  if(owner==0||under!=owner)return Color.Empty;
+  return Sample(host,x,y,Color.Empty);
+ }
  public static Color Sample(IntPtr host,int x,int y,Color fallback){
   if(!OnHost(host,x,y))return fallback;
   var dc=GetDC(IntPtr.Zero);
@@ -117,10 +127,12 @@ internal sealed class Spot {
  public int frameX,frameY,frameW,frameH;
  public double corner;
  public bool frameCovered;
+ public Color accent=Color.Empty;
+ public int swatchX,swatchY;
  public double scale;
  public string titleKey;
  public bool light;public Color fill=Color.FromArgb(54,54,54);
- public bool Same(Spot o){return o!=null&&x==o.x&&y==o.y&&w==o.w&&h==o.h&&Math.Abs(scale-o.scale)<.0001&&titleKey==o.titleKey&&fill.ToArgb()==o.fill.ToArgb();}
+ public bool Same(Spot o){return o!=null&&x==o.x&&y==o.y&&w==o.w&&h==o.h&&Math.Abs(scale-o.scale)<.0001&&titleKey==o.titleKey&&fill.ToArgb()==o.fill.ToArgb()&&accent.ToArgb()==o.accent.ToArgb();}
 }
 internal static class Locate {
  // UI Automation rounds fractional edges independently. Snap a one-pixel discrepancy
@@ -162,12 +174,16 @@ internal static class Locate {
     var box=p.Current.BoundingRectangle;
     if(box.IsEmpty||box.Height>bound.Height*.82)break;
     var slots=new List<Rect>();var buttons=new List<Rect>();
+    AutomationElement action=null;double far=Double.NegativeInfinity;
     var c=tw.GetFirstChild(p);
     for(int j=0;j<36&&c!=null;j++,c=tw.GetNextSibling(c)){
      var cc=c.Current;var b=cc.BoundingRectangle;
      if(b.IsEmpty||!In(b,box)||b.Top<e.BoundingRectangle.Bottom-3||b.Width<3||b.Height<5)continue;
      if(b.Width>box.Width*.85)continue;
-     slots.Add(b);if(cc.ControlType==ControlType.Button)buttons.Add(b);
+     slots.Add(b);if(cc.ControlType==ControlType.Button){
+      buttons.Add(b);
+      if(b.Right>far){far=b.Right;action=c;}
+     }
     }
     if(buttons.Count<3)continue;
     Rect last=buttons.OrderByDescending(b=>b.Right).First();
@@ -189,8 +205,17 @@ internal static class Locate {
     spot.frameH=(int)Math.Round(box.Bottom)-origin.Y-spot.frameY;
     spot.corner=Math.Min(21.5,box.Height/(2*scale));
     spot.titleKey=key;
-    spot.fill=parked?light:Sys.Sample(host,origin.X+spot.rightBoundary-Math.Max(2,(int)(4*scale)),origin.Y+spot.y+spot.h/2,light);
-    spot.light=(spot.fill.R*3+spot.fill.G*6+spot.fill.B>=1360);results.Add(spot);break;
+    // Use the solid upper-left quadrant of the send/stop button. The icon
+    // occupies its center and the animation is clipped out of this quadrant.
+    if(action!=null&&last.Height>0&&Math.Abs(last.Width/last.Height-1)<.18&&
+       box.Right-last.Right<20*scale&&box.Bottom-last.Bottom<20*scale){
+     var button=action.Current;
+     if(button.IsEnabled&&!button.IsOffscreen&&Regex.IsMatch(button.Name??"",@"^(?:发送|停止|提交|中止|Send\b|Stop\b|Submit\b)",RegexOptions.IgnoreCase)){
+      spot.swatchX=(int)Math.Round(last.Left+.20*last.Width)-origin.X;
+      spot.swatchY=(int)Math.Round(last.Top+.32*last.Height)-origin.Y;
+     }
+    }
+    results.Add(spot);break;
    }
   }
   if(results.Count==0)return null;
@@ -203,6 +228,19 @@ internal static class Locate {
    if(!b.IsEmpty&&b.IntersectsWith(frameBox))pick.frameCovered=true;
   }
   if((!parked&&(!Sys.Visible(host)||Sys.Origin(host)!=origin))||key!=Digest(page.Current.Name))return null;
+  pick.fill=light;
+  if(!parked&&!pick.frameCovered&&Sys.GetForegroundWindow()==host){
+   int gapLeft=pick.x+pick.w,gapRight=pick.rightBoundary;
+   if(gapRight-gapLeft>=2){
+    var fill=Sys.NativePixel(host,origin.X+(gapLeft+gapRight)/2,origin.Y+pick.y+pick.h/2-(int)Math.Round(4*pick.scale));
+    if(!fill.IsEmpty)pick.fill=fill;
+   }
+   if(BeamPalette.Inside(pick)){
+    var x=origin.X+pick.swatchX;var y=origin.Y+pick.swatchY;
+    pick.accent=BeamPalette.Swatch(Sys.NativePixel(host,x-1,y),Sys.NativePixel(host,x,y),Sys.NativePixel(host,x+1,y),pick.fill);
+   }
+  }
+  pick.light=BeamPalette.IsLight(pick.fill);
   return pick;
  }
  public static Spot Layout(double left,double right,double mid,double rowHeight,double scale,int cw,int ch){
@@ -368,7 +406,7 @@ internal sealed class BarApp : IDisposable {
  }
  void MainRead(){
   Reader worker=null;string lastKey=null;bool hadAgents=false,navPosted=false;int warmTicks=0;
-  long lastAt=-3000;Values latest=null;Color light=Color.FromArgb(54,54,54);
+  long lastAt=-3000;Values latest=null;Color light=Color.FromArgb(54,54,54),lastAccent=Color.Empty;
   try{
    Sys.SetThreadDpiAwarenessContext(Sys.GetWindowDpiAwarenessContext(host));
    while(!stop.WaitOne(0)){
@@ -380,6 +418,9 @@ internal sealed class BarApp : IDisposable {
       p.status="no-composer";
       var s=Locate.Run(host,light,false);p.spot=s;
       if(s!=null){
+       if(s.titleKey!=lastKey||BeamPalette.IsLight(light)!=s.light)lastAccent=Color.Empty;
+       if(s.accent.IsEmpty)s.accent=lastAccent;
+       else lastAccent=s.accent;
        light=s.fill;p.status="unmatched";
        bool needAgents=panels.WantsDetails; if(s.titleKey!=lastKey||latest==null||time.ElapsedMilliseconds-lastAt>=1050||(needAgents&&!hadAgents)){
         if(lastKey!=null&&lastKey!=s.titleKey)frame=new Packet{status="changing"};

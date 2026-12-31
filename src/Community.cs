@@ -24,17 +24,18 @@ internal class PanelPrefs {
  public string defaultPage{get;set;} public bool includeChildren{get;set;}
  public PanelPrefs(){
   enabled=motion=speed=subagentTelemetry=estimate=cli=mask=sidebar=showActivity=includeChildren=true;
-  tokenUnit="auto";activityColor="gemini";beamSpeed=beamThickness=100;theme="system";days=1;interval=30;defaultPage="today";
+  tokenUnit="auto";activityColor="chatgpt";beamSpeed=beamThickness=100;theme="system";days=1;interval=30;defaultPage="today";
  }
  public static readonly string Root=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"Programs","CodexTokenMeter");
  public static readonly string Target=Path.Combine(Root,"community-display.json");
  public static int Version;
- public static PanelPrefs Live=Load();
  public static readonly string[] Presets=new[]{"current","weeklyQuota","today","24h","7d","yesterday","week","month","30d","all","custom"};
+ // Validate only after the preset list is available, including on a cold start.
+ public static PanelPrefs Live=Load();
  public bool Valid(){
   return new[]{1,2,7,30}.Contains(days)&&new[]{0,15,30,60}.Contains(interval)&&Presets.Contains(defaultPage)&&
    new[]{"auto","exact","zh"}.Contains(tokenUnit)&&new[]{"system","dark","light"}.Contains(theme)&&
-   new[]{"gemini","blue","purple","aurora","rainbow"}.Contains(activityColor)&&
+   new[]{"chatgpt","gemini","blue","purple","aurora","rainbow"}.Contains(activityColor)&&
    beamSpeed>=25&&beamSpeed<=200&&beamThickness>=25&&beamThickness<=200;
  }
  public static PanelPrefs Load(){
@@ -293,7 +294,7 @@ internal sealed class CommunityPage:IDisposable {
   if(!beam||!ready||disposed)return;
   if(!controller.IsVisible)controller.IsVisible=true;
   Send(new{type="beam",width=s.w,height=s.h,scale=s.scale,radius=s.corner,dark=!s.light,
-   palette=prefs.activityColor,speed=prefs.beamSpeed/100.0,thickness=prefs.beamThickness/100.0,mono=prefs.mono,running});
+   palette=prefs.activityColor,colors=BeamPalette.Stops(s,prefs),speed=prefs.beamSpeed/100.0,thickness=prefs.beamThickness/100.0,mono=prefs.mono,running});
  }
  public void SuspendBeam(){
   if(!beam||disposed)return;

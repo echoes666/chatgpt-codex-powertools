@@ -88,6 +88,8 @@ internal static class PopupTest {
   await Preference("流光速度","150%","beamSpeed","150");
   await Preference("流光粗细","75%","beamThickness","75");
   await Expect("JSON.parse(localStorage.ptPreferences).beamSpeed===150 && JSON.parse(localStorage.ptPreferences).beamThickness===75 && JSON.parse(localStorage.ptPreferences).activityColor==='aurora'","independent beam preferences");
+  await Preference("流光配色","跟随 ChatGPT","activityColor","chatgpt");
+  await Expect("JSON.parse(localStorage.ptPreferences).beamSpeed===150 && JSON.parse(localStorage.ptPreferences).beamThickness===75","theme preserves speed and thickness");
   Log("Beam controls passed in the isolated settings view.");
   await Browser("el('tab-0').click()");await Expect("el('range-summary')?.textContent.includes('重置')&&el('range').getBoundingClientRect().width>0","restored overview");
   Log("Menu, renewal, new data, seven days, cache and tab restore passed.");

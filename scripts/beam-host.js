@@ -25,13 +25,20 @@ function draw(){
  const box={w:p.width/physical-2*pad,h:p.height/physical-2*pad,r:p.radius};
  if(box.w<20||box.h<20)return;
  document.documentElement.classList.toggle('dark',p.dark);
- document.documentElement.style.setProperty('--primary',p.mono?(p.dark?'#d2d5da':'#62656b'):'#4285f4');
  frame.style.inset=pad+'px auto auto '+pad+'px';
  frame.style.width=box.w+'px';frame.style.height=box.h+'px';
  frame.style.transformOrigin=(-pad)+'px '+(-pad)+'px';
  frame.style.transform=Math.abs(ratio-1)<.001?'none':'scale('+ratio+')';
- const paletteKey=p.mono?'accent':({gemini:'gemini',blue:'accent',aurora:'aurora',purple:'neon',rainbow:'colorful'})[p.palette]||'gemini';
- root.render(h(ComposerWorkingBeam,{frame,box,active:p.running,paletteKey,quotaTone:'',speedScale:p.speed,thicknessScale:p.thickness,key:p.mono?'mono':'normal'}));
+ const paletteKey=p.mono?'mono':({gemini:'gemini',blue:'blue',aurora:'aurora',purple:'neon',rainbow:'colorful'})[p.palette]||'chatgpt';
+ if(['chatgpt','mono','blue'].includes(paletteKey)){
+  if(!Array.isArray(p.colors)||p.colors.length!==5||!p.colors.every(c=>Array.isArray(c)&&c.length===4&&c.every(v=>Number.isFinite(v)&&v>=0&&v<=1))){
+   send({action:'fault'});return;
+  }
+  BEAM_PALETTES[paletteKey]=p.colors;
+ }
+ // Keep one canvas and the same animation phase through host theme changes.
+ p.colorKey=JSON.stringify([p.dark,p.colors,p.scale,p.speed,p.thickness]);
+ root.render(h(ComposerWorkingBeam,{frame,box,active:p.running,paletteKey,quotaTone:'',speedScale:p.speed,thicknessScale:p.thickness}));
 }
 const changes=new MutationObserver(()=>{
  const beam=frame.firstElementChild;

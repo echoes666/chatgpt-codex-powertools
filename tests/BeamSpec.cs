@@ -31,6 +31,25 @@ internal static class BeamSpec {
  [DllImport("user32.dll")]static extern IntPtr GetForegroundWindow();
  static void Log(string s){File.AppendAllText("beam-test.txt",s+Environment.NewLine);}
  static void Require(bool ok,string message){if(!ok)throw new Exception(message);}
+ static void SampleChecks(){
+  var palette=TypeOf("BeamPalette");
+  var inside=palette.GetMethod("Inside",all);
+  foreach(double scale in new[]{1d,1.25,1.5,1.75,2d,2.5,3d,4d}){
+   var s=Box(scale);
+   int right=(int)Get(s,"frameX")+(int)Get(s,"frameW"),bottom=(int)Get(s,"frameY")+(int)Get(s,"frameH");
+   Set(s,"swatchX",right-(int)Math.Round(30.4*scale));Set(s,"swatchY",bottom-(int)Math.Round(27*scale));
+   Require((bool)inside.Invoke(null,new[]{s}),"missed native action button");
+   Set(s,"swatchX",right-(int)Math.Round(10*scale));
+   Require(!(bool)inside.Invoke(null,new[]{s}),"recursive glow sampling");
+  }
+  var swatch=palette.GetMethod("Swatch",all);
+  Color c=Color.FromArgb(30,160,121),bg=Color.FromArgb(54,54,54);
+  Require(((Color)swatch.Invoke(null,new object[]{c,c,c,bg})).ToArgb()==c.ToArgb(),"flat accent");
+  foreach(var invalid in new[]{Color.Empty,bg,Color.White})
+   Require(((Color)swatch.Invoke(null,new object[]{c,invalid,c,bg})).IsEmpty,"rejected mixed pixels");
+  Require(((Color)swatch.Invoke(null,new object[]{bg,bg,bg,bg})).IsEmpty,"empty button area");
+  Log("Native accent, occlusion, icon edges and eight sampling scales passed.");
+ }
  static IDisposable owner;
  static object page;
  static int rc=11;
@@ -53,6 +72,38 @@ internal static class BeamSpec {
  }
  static async Task Capture(string name){
   using(var f=File.Create(name+".png"))await web.CapturePreviewAsync(CoreWebView2CapturePreviewImageFormat.Png,f);
+ }
+ static async Task WaitForFade(){
+  // Shader compilation can finish after the controller is ready. Check the
+  // actual fade uniform instead of treating a partly faded frame as empty.
+  for(int i=0;i<160;i++){
+   if(await Js("(()=>{if(c?.localName==='svg')return true;const g=c?.getContext('webgl'),p=g?.getParameter(g.CURRENT_PROGRAM);return !!p&&g.getUniform(p,g.getUniformLocation(p,'u_fade'))>=.999})()")=="true"){
+    await Task.Delay(65);return;
+   }
+   await Task.Delay(25);
+  }
+  throw new Exception("the beam never reached full visibility");
+ }
+ static async Task ThemeChecks(object prefs,object box){
+  bool gpu=await Js("c.localName==='canvas'")=="true";
+  await Js("(()=>{window.originalBeam=c;window.sampleColor=()=>{if(c.localName==='svg')return c.querySelectorAll('stop')[1].getAttribute('stop-color').match(/[0-9]+/g).map(Number);const gl=c.getContext('webgl'),p=gl.getParameter(gl.CURRENT_PROGRAM);return Array.from(gl.getUniform(p,gl.getUniformLocation(p,'u_colors[2]'))).slice(0,3).map(x=>Math.round(255*x))};return true})()");
+  Require(await Js("c.dataset.palette==='chatgpt'&&Math.min(...sampleColor())>=185&&Math.max(...sampleColor())-Math.min(...sampleColor())<12")=="true","dark silver");
+  Set(box,"light",true);Set(box,"fill",Color.White);Set(box,"accent",Color.FromArgb(13,13,13));
+  Require(!Tick(box),"light theme");await Task.Delay(210);
+  Require(await Js("c===originalBeam&&Math.max(...sampleColor())<106")=="true","light graphite without rebuilding");
+  await Capture("beam-paper");
+  Set(box,"light",false);Set(box,"fill",Color.FromArgb(54,54,54));Set(box,"accent",Color.FromArgb(16,163,127));
+  Tick(box);await Task.Delay(220);
+  Require(await Js("c===originalBeam&&sampleColor()[1]>sampleColor()[0]+35&&sampleColor()[1]>sampleColor()[2]")=="true","custom green");
+  await Capture("beam-green");
+  Set(box,"accent",Color.FromArgb(103,76,207));Tick(box);await Task.Delay(180);
+  Require(await Js("c===originalBeam&&sampleColor()[2]>sampleColor()[1]+30")=="true","accent-only change");
+  Set(prefs,"mono",true);TypeOf("PanelPrefs").GetField("Version",all).SetValue(null,12);
+  Tick(box);await Task.Delay(180);
+  Require(await Js("c===originalBeam&&Math.max(...sampleColor())-Math.min(...sampleColor())<2")=="true","monochrome");
+  Set(prefs,"mono",false);Set(prefs,"activityColor","chatgpt");TypeOf("PanelPrefs").GetField("Version",all).SetValue(null,13);
+  Set(box,"accent",Color.White);Tick(box);await Task.Delay(150);
+  Log("Automatic silver, graphite, color-only update and monochrome passed on "+(gpu?"WebGL":"SVG")+".");
  }
  static void CheckFrames(){
   var visible=new bool[4];double first=-1;bool moved=false;
@@ -89,6 +140,11 @@ internal static class BeamSpec {
   using(var form=new Form{ShowInTaskbar=false,ClientSize=new Size(2200,1400),Location=new Point(-7400,-4600),StartPosition=FormStartPosition.Manual}){
    try{
     var prefs=New("PanelPrefs");
+    SampleChecks();
+    Require((string)Get(prefs,"activityColor")=="chatgpt","expected adaptive default");
+    foreach(var name in new[]{"gemini","blue","rainbow","purple","aurora","chatgpt"}){
+     Set(prefs,"activityColor",name);Require((bool)Call(prefs,"Valid"),"unrecognized saved color "+name);
+    }
     TypeOf("PanelPrefs").GetField("Live",all).SetValue(null,prefs);
     owner=(IDisposable)New("BeamHost",form.Handle,true);
     var box=Box(1.5);
@@ -114,7 +170,7 @@ internal static class BeamSpec {
     Require((GetWindowLong(h,-20)&0x08000020)==0x08000020,"must ignore pointer and activation");
     Require((int)Get(page,"ChildPid")==0,"animation started a telemetry worker");
     CheckRegion(h,ctrl.Bounds.Width,ctrl.Bounds.Height,1.5);
-    await Task.Delay(690);
+    await WaitForFade();
     if((bool)Get(page,"Failed"))throw new Exception("paint "+Get(page,"Problem"));
     Log("engine "+Get(page,"BeamKind")+" "+await Js("({ready:document.readyState,visible:!document.hidden,scale:devicePixelRatio,name:c?.localName,width:c?.width?.baseVal?.value||c?.width,height:c?.height?.baseVal?.value||c?.height,palette:c?.dataset.palette})"));
     Require(await Js("c?.dataset.active==='true'&&!!c.getBoundingClientRect().width")=="true","no working beam");
@@ -125,6 +181,7 @@ internal static class BeamSpec {
      Require(await Js("checkTimes.length>=3")=="true","stalled renderer");
      CheckFrames();
     }
+    await ThemeChecks(prefs,box);
     foreach(var z in new[]{1d,1.25d,1.5d,1.75d,2d,2.5d}){
      var next=Box(z,620,155);
      ctrl.ShouldDetectMonitorScaleChanges=false;ctrl.RasterizationScale=z;
@@ -150,6 +207,10 @@ internal static class BeamSpec {
      await Js("c.getContext('webgl').getExtension('WEBGL_lose_context')?.loseContext()");
      await Task.Delay(320);
      Require(await Js("c.localName==='svg'&&!!c.querySelector('path')")=="true","SVG fallback");
+     Set(box,"light",false);Set(box,"fill",Color.FromArgb(54,54,54));Set(box,"accent",Color.White);
+     Set(prefs,"activityColor","chatgpt");TypeOf("PanelPrefs").GetField("Version",all).SetValue(null,2);
+     Tick(box);await Task.Delay(230);
+     Require(await Js("c.dataset.palette==='chatgpt' && Math.min(...c.querySelectorAll('stop')[1].getAttribute('stop-color').match(/[0-9]+/g).map(Number))>=185")=="true","SVG theme binding");
      await Capture("beam-svg");
     }
     Tick(box,true,false);

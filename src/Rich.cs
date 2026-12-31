@@ -24,13 +24,14 @@ internal sealed class ActivityLine : IDisposable {
  readonly int revision;
  readonly bool light;
  readonly Color background;
+ readonly Color accent;
  int offset;
  public ActivityLine(Spot s,Action<Bitmap,int,int> paint){
-  revision=PanelPrefs.Version;scale=s.scale;light=s.light;background=s.fill;
+  revision=PanelPrefs.Version;scale=s.scale;light=s.light;background=s.fill;accent=s.accent;
   var prefs=PanelPrefs.Live;
   var palette=new Rich.CardInk(light);string mode=prefs.activityColor;
-  Color ink=prefs.mono?palette.dim:mode=="purple"?palette.indigo:mode=="aurora"?palette.green:palette.blue;
-  bool spectrum=!prefs.mono&&mode=="rainbow";
+  Color ink=prefs.mono||mode=="chatgpt"||mode=="blue"?BeamPalette.Peak(s,prefs):mode=="purple"?palette.indigo:mode=="aurora"?palette.green:palette.blue;
+  bool spectrum=!prefs.mono&&(mode=="rainbow"||mode=="gemini");
   int h=Math.Max(2,(int)Math.Ceiling(2*scale)),beam=(int)Math.Round(72*scale);
   draw=paint;span=s.w+beam;y=s.h-h;
   tile=new Bitmap(s.w+span,h,PixelFormat.Format32bppRgb);
@@ -46,7 +47,7 @@ internal sealed class ActivityLine : IDisposable {
   tick.Tick+=Advance;
  }
  public bool Matches(Spot s){
-  return s.w==tile.Width-span&&s.h==y+tile.Height&&s.light==light&&background==s.fill&&Math.Abs(scale-s.scale)<.001&&revision==PanelPrefs.Version;
+  return s.w==tile.Width-span&&s.h==y+tile.Height&&s.light==light&&background==s.fill&&accent==s.accent&&Math.Abs(scale-s.scale)<.001&&revision==PanelPrefs.Version;
  }
  public void Paint(Graphics g){g.DrawImageUnscaled(tile,offset,y);}
  void Advance(object sender,EventArgs e){
@@ -149,11 +150,11 @@ internal static class Rich {
   if(n>=1000)return (n/1000.0).ToString(n>=10000?"0":"0.#",ci)+"k";
   return n.ToString(ci);
  }
- static void Activity(Graphics g,float w,float h,Values v,CardInk a){
+ static void Activity(Graphics g,float w,float h,Values v,CardInk a,Spot s){
   if(!v.busy||!PanelPrefs.Live.showActivity||PanelPrefs.Live.motion)return;
   string mode=PanelPrefs.Live.activityColor;
   Color c=mode=="aurora"?a.green:mode=="purple"?a.indigo:a.blue;
-  if(PanelPrefs.Live.mono)c=a.dim;
+  if(PanelPrefs.Live.mono||mode=="chatgpt"||mode=="blue")c=BeamPalette.Peak(s,PanelPrefs.Live);
   const float phase=.5f;
   using(var pen=new Pen(Color.FromArgb(52,c),1))g.DrawLine(pen,0,h-1,w,h-1);
   float x=(w+72)*phase-72;
@@ -185,7 +186,7 @@ internal static class Rich {
      Text(g,labels[k],pos,-1.5f,span-1,14,9.5f,a.dim,1,false,true);
      Text(g,nums[k],pos,10,span-1,14,11,colors[k],1,false,true);
     }
-    Activity(g,w,h,v,a);return b;
+    Activity(g,w,h,v,a,s);return b;
    }
    for(int i=0;i<tabs.Length;i++){
     float start=marks[i]*w,span=(marks[i+1]-marks[i])*w,center=start+8;
@@ -205,7 +206,7 @@ internal static class Rich {
     }
     if(!PanelPrefs.Live.icons)Text(g,text,start+17,0,span-20,h,12.4f,ink,1,false,true);
    }
-   Activity(g,w,h,v,a);
+   Activity(g,w,h,v,a,s);
   }
   return b;
  }

@@ -18,7 +18,7 @@ function replaceSection(start,end,value){
  if(a<0||b<0||b-a>13000)throw Error('cannot find section '+start+' '+a+' '+b);
  s=s.slice(0,a)+value+s.slice(b);
 }
-const prefs={enabled:true,systemFont:false,motion:true,speed:true,icons:false,mono:false,subagentTelemetry:true,tokenUnit:"auto",compact:false,theme:"system",days:1,interval:30,estimate:true,cli:true,mask:true,diagnostics:false,sidebar:true,showActivity:true,activityColor:"gemini",beamSpeed:100,beamThickness:100,defaultPage:"today",includeChildren:true};
+const prefs={enabled:true,systemFont:false,motion:true,speed:true,icons:false,mono:false,subagentTelemetry:true,tokenUnit:"auto",compact:false,theme:"system",days:1,interval:30,estimate:true,cli:true,mask:true,diagnostics:false,sidebar:true,showActivity:true,activityColor:"chatgpt",beamSpeed:100,beamThickness:100,defaultPage:"today",includeChildren:true};
 const groups=[
  ["general","常规与外观","enabled","启用 Powertools","控制输入框指标，保留侧栏入口。"],
  ["general","常规与外观","theme","面板外观","跟随桌面应用，或选择浅色、深色。",[["system","跟随应用"],["light","浅色"],["dark","深色"]]],
@@ -28,14 +28,14 @@ const groups=[
  ["beams","动效与侧栏","motion","界面动效","标签切换、指示器和悬停反馈。"],
  ["beams","动效与侧栏","sidebar","显示侧栏入口名称","关闭后只显示调节图标。"],
  ["beams","动效与侧栏","showActivity","工作时输入框流光","生成回复时，流光沿输入框的圆角边缘移动。"],
- ["beams","动效与侧栏","activityColor","流光配色","选择光带的渐变色。",[["gemini","原版渐变"],["blue","主题蓝"],["aurora","极光"],["purple","霓虹"],["rainbow","炫彩"]]],
+ ["beams","动效与侧栏","activityColor","流光配色","跟随输入框明暗和发送按钮颜色。中性主题使用银白或石墨灰。",[["chatgpt","跟随 ChatGPT"],["gemini","原版渐变"],["blue","主题蓝"],["aurora","极光"],["purple","霓虹"],["rainbow","炫彩"]]],
  ["beams","动效与侧栏","beamSpeed","流光速度","100% 时每 2.8 秒环绕一圈。",[25,50,75,100,125,150,175,200].map(n=>[n,n+"%"])],
  ["beams","动效与侧栏","beamThickness","流光粗细","同步调整边缘线条和光晕宽度。",[25,50,75,100,125,150,175,200].map(n=>[n,n+"%"])],
  ["features","统计与增强","cli","合并统计 Codex CLI 用量","在概览和事件中加入同一档案的命令行请求。"],
  ["features","统计与增强","includeChildren","合并统计子任务","按独立请求去重，在来源中可单独筛选。"],
  ["features","统计与增强","tokenUnit","Token 计数单位","概览和工具栏的计数单位。",[["auto","K / M / B"],["zh","万 / 亿"],["exact","面板精确数值"]]],
  ["features","统计与增强","speed","速度与统计","在输入框显示输出速度。"],
- ["features","统计与增强","mono","底栏指标样式","仪表和缓存圆环的配色。",[[false,"语义彩色"],[true,"单色"]]],
+ ["features","统计与增强","mono","底栏指标样式","选择单色时，输入框流光也使用中性灰阶。",[[false,"语义彩色"],[true,"单色"]]],
  ["features","统计与增强","icons","仅显示图标","隐藏底栏内联数字，悬停查看详情。"],
  ["features","统计与增强","subagentTelemetry","子任务用量明细","在会话明细内单列子任务及合计用量。"],
  ["features","统计与增强","days","事件读取范围","请求和错误事件的默认读取范围。",[[1,"今天"],[2,"近 2 天"],[7,"近 7 天"],[30,"近 30 天"]]],
