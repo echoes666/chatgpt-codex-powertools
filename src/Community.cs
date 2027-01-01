@@ -454,21 +454,22 @@ internal sealed partial class CommunityPage:IDisposable {
   quickStart=destination;ActiveTool=destination=="overview"?"":destination;
   beam=isBeam;stats=isStats;start=origin+(beam?"beam.html":stats?"stats.html":"index.html");
   owner=parent;area=bounds;key=titleKey??"";test=isolated;
-  var tid=dispatch.Handle;
-  if(SynchronizationContext.Current==null)SynchronizationContext.SetSynchronizationContext(new WindowsFormsSynchronizationContext());
-  surface=new Strip(owner,sidebarBeam?"Powertools · 侧栏流光":beam?"Powertools · 输入框流光":stats?"Powertools · 会话统计":"Powertools · 社区面板",true,beam);
-  if(test||stats||beam){
-   bool showInitially=test&&!sidebarBeam;
-   Sys.SetWindowPos(surface.Handle,IntPtr.Zero,showInitially?0:area.x,showInitially?0:area.y,area.w,area.h,0x10|(showInitially?0x40u:0u)|0x200);
-  }else{
-   using(var b=new Bitmap(area.w,area.h))using(var g=Graphics.FromImage(b)){
-    g.Clear(area.light?Color.White:Color.FromArgb(12,12,15));
-    Rich.Text(g,"Powertools   ·   正在打开本机统计…",40,30,area.w-80,60,(float)area.scale*14,area.light?Color.DimGray:Color.Gainsboro);
-    if(!surface.Display(area,b))throw new InvalidOperationException("panel rectangle");
+  try{
+   var tid=dispatch.Handle;
+   if(SynchronizationContext.Current==null)SynchronizationContext.SetSynchronizationContext(new WindowsFormsSynchronizationContext());
+   if(!stats&&!beam)reserved=TakeShell(owner,area,test,!ToolOnly);
+   surface=reserved!=null?reserved.parent:new Strip(owner,sidebarBeam?"Powertools · 侧栏流光":beam?"Powertools · 输入框流光":stats?"Powertools · 会话统计":"Powertools · 社区面板",true,beam);
+   if(test||stats||beam){
+    bool showInitially=test&&!sidebarBeam;
+    Sys.SetWindowPos(surface.Handle,IntPtr.Zero,showInitially?0:area.x,showInitially?0:area.y,area.w,area.h,0x10|(showInitially?0x40u:0u)|0x200);
+   }else{
+    bool shown=surface.DisplaySolid(area,area.light?Color.White:Color.FromArgb(12,12,15),g=>
+     Rich.Text(g,"Powertools   ·   正在打开本机统计…",40,30,area.w-80,60,(float)area.scale*14,area.light?Color.DimGray:Color.Gainsboro));
+    if(!shown)throw new InvalidOperationException("panel rectangle");
    }
-  }
-  if(!stats&&!beam)historyWriter=new ViewMemory.Writer(test);
-  Begin();
+   if(!stats&&!beam)historyWriter=new ViewMemory.Writer(test);
+   Begin();
+  }catch{Dispose();throw;}
  }
  void BeginOverview(){
   history=ToolOnly?ViewMemory.Load(test):historyWriter.Open(out historyError);
@@ -506,31 +507,199 @@ internal sealed partial class CommunityPage:IDisposable {
    return ready;
   }finally{if(creating==pending)creating=null;}
  }
+ // One private about:blank controller for a verified entry hover. No page,
+ // history writer, query, worker, document URL, context key, or message sink.
+ sealed class BlankShell:IDisposable{
+  const int LifeMs=2500;
+  readonly int ui=Thread.CurrentThread.ManagedThreadId;
+  readonly uint process,thread,dpi;
+  readonly int width,height;
+  readonly bool light;
+  readonly long until=Stopwatch.GetTimestamp()+Stopwatch.Frequency*LifeMs/1000;
+  readonly System.Windows.Forms.Timer expiry=new System.Windows.Forms.Timer{Interval=LifeMs};
+  readonly IntPtr host;
+  readonly bool isolated;
+  internal readonly Strip parent;
+  internal CoreWebView2Environment runtime;
+  CoreWebView2Controller blank;
+  internal Task<bool> preparing;
+  internal bool ready,claimed;
+  bool closed,timerClosed;
+  internal BlankShell(IntPtr h,Spot bounds,bool test){
+   host=h;isolated=test;light=bounds.light;
+   thread=Sys.GetWindowThreadProcessId(h,out process);dpi=Sys.GetDpiForWindow(h);
+   Sys.Box client;
+   if(process==0||thread==0||dpi==0||!Sys.GetClientRect(h,out client))throw new InvalidOperationException("no client");
+   width=client.Width;height=client.Height;
+   if(!Eligible()||!Fits(bounds))throw new InvalidOperationException("unconfirmed intent");
+   parent=new Strip(h,"Powertools · 社区面板",true,false);
+  }
+  bool Fits(Spot b){
+   return b!=null&&b.w>0&&b.h>0&&b.x>=0&&b.y>=0&&b.x<=width-b.w&&b.y<=height-b.h&&
+    (isolated||b.cw==width&&b.ch==height);
+  }
+  internal bool Eligible(){
+   if(closed||ui!=Thread.CurrentThread.ManagedThreadId||(!claimed&&Stopwatch.GetTimestamp()>=until)||
+      !Sys.IsWindow(host)||!isolated&&(!Sys.Visible(host)||Sys.GetForegroundWindow()!=host))return false;
+   var cfg=PanelPrefs.ForPage(isolated);if(!cfg.enabled||!cfg.preload)return false;
+   uint pid;Sys.Box rect;
+   return Sys.GetWindowThreadProcessId(host,out pid)==thread&&pid==process&&Sys.GetDpiForWindow(host)==dpi&&
+    Sys.GetClientRect(host,out rect)&&rect.Width==width&&rect.Height==height&&
+    (parent==null||parent.Handle!=IntPtr.Zero&&Sys.IsWindow(parent.Handle)&&Sys.GetParent(parent.Handle)==host&&
+     (claimed||(Sys.GetWindowLong(parent.Handle,-16)&0x10000000)==0));
+  }
+  internal bool Matches(IntPtr owner,Spot b,bool test){
+   return host==owner&&isolated==test&&Eligible()&&Fits(b)&&light==b.light&&(!ready||blank!=null&&Fresh(blank));
+  }
+  void StopTimer(){
+   if(timerClosed)return;timerClosed=true;expiry.Stop();expiry.Dispose();
+  }
+  internal void Claim(){claimed=true;StopTimer();}
+  static bool Fresh(CoreWebView2Controller ctrl){
+   string url=ctrl.CoreWebView2.Source;
+   return !ctrl.IsVisible&&(url==""||String.Equals(url,"about:blank",StringComparison.Ordinal));
+  }
+  void RefuseNavigation(object sender,CoreWebView2NavigationStartingEventArgs e){e.Cancel=true;}
+  void RefuseResource(object sender,CoreWebView2WebResourceRequestedEventArgs e){
+   e.Response=runtime.CreateWebResourceResponse(new MemoryStream(new byte[0]),403,"Blank only","Content-Type: text/plain");
+  }
+  internal async Task<bool> Prepare(){
+   CoreWebView2Controller creatingCtrl=null;
+   try{
+    expiry.Tick+=(s,e)=>{if(pendingShell==this)CancelShell();};
+    expiry.Start();
+    runtime=await Runtime(isolated);
+    if(!Eligible())return false;
+    var opts=runtime.CreateCoreWebView2ControllerOptions();
+    opts.ProfileName="Powertools";opts.IsInPrivateModeEnabled=true;
+    opts.DefaultBackgroundColor=light?Color.White:Color.FromArgb(10,10,12);
+    creatingCtrl=await runtime.CreateCoreWebView2ControllerAsync(parent.Handle,opts);
+    if(!Eligible())return false;
+    creatingCtrl.IsVisible=false;creatingCtrl.AllowExternalDrop=false;
+    var local=creatingCtrl.CoreWebView2;
+    var settings=local.Settings;
+    settings.IsWebMessageEnabled=false;settings.IsScriptEnabled=false;settings.AreHostObjectsAllowed=false;
+    settings.AreDevToolsEnabled=false;settings.IsGeneralAutofillEnabled=false;settings.IsPasswordAutosaveEnabled=false;
+    settings.AreDefaultScriptDialogsEnabled=false;settings.AreDefaultContextMenusEnabled=false;
+    local.NavigationStarting+=RefuseNavigation;local.FrameNavigationStarting+=RefuseNavigation;
+    local.AddWebResourceRequestedFilter("*",CoreWebView2WebResourceContext.All);
+    local.WebResourceRequested+=RefuseResource;
+    if(!Fresh(creatingCtrl)||!Eligible())return false;
+    blank=creatingCtrl;creatingCtrl=null;ready=true;return true;
+   }catch{return false;}
+   finally{
+    if(creatingCtrl!=null)try{creatingCtrl.Close();}catch{}
+    shellStarting=false;
+    if(!ready){if(pendingShell==this)CancelShell();else Dispose();}
+   }
+  }
+  internal CoreWebView2Controller Take(){
+   if(!claimed||!ready||blank==null||!Eligible()||!Fresh(blank))return null;
+   var local=blank.CoreWebView2;
+   local.NavigationStarting-=RefuseNavigation;local.FrameNavigationStarting-=RefuseNavigation;
+   local.WebResourceRequested-=RefuseResource;
+   local.RemoveWebResourceRequestedFilter("*",CoreWebView2WebResourceContext.All);
+   var result=blank;blank=null;return result;
+  }
+  public void Dispose(){
+   if(closed)return;closed=true;ready=false;StopTimer();
+   if(blank!=null){try{blank.Close();}catch{}blank=null;}
+   if(!claimed&&parent!=null)try{parent.Dispose();}catch{}
+  }
+ }
+ static BlankShell pendingShell;
+ static bool shellStarting;
+ static long shellCooldown;
+ BlankShell reserved;
+ public bool AdoptedShell{get;private set;}
+ public static bool ShellPending{get{return pendingShell!=null;}}
+ public static bool ShellReady{get{return pendingShell!=null&&pendingShell.ready;}}
+ public static void CancelShell(){
+  var shell=pendingShell;if(shell==null)return;
+  pendingShell=null;shellCooldown=Stopwatch.GetTimestamp()+Stopwatch.Frequency*2;
+  shell.Dispose();
+ }
+ public static Task<bool> WarmShell(IntPtr owner,Spot bounds,bool isolated){
+  if(Thread.CurrentThread.GetApartmentState()!=ApartmentState.STA||
+     !(SynchronizationContext.Current is WindowsFormsSynchronizationContext))
+   return Task.FromResult(false);
+  try{
+   if(owner==IntPtr.Zero||bounds==null||isolated&&!ViewMemory.IsTestHost()){CancelShell();return Task.FromResult(false);}
+   var existing=pendingShell;
+   if(existing!=null){
+    if(existing.Matches(owner,bounds,isolated))return existing.preparing??Task.FromResult(false);
+    CancelShell();
+   }
+   if(shellStarting||Stopwatch.GetTimestamp()<shellCooldown)return Task.FromResult(false);
+   var prefs=PanelPrefs.ForPage(isolated);
+   if(!prefs.enabled||!prefs.preload||!isolated&&(!Sys.Visible(owner)||Sys.GetForegroundWindow()!=owner))return Task.FromResult(false);
+   var next=new BlankShell(owner,bounds,isolated);
+   pendingShell=next;shellStarting=true;next.preparing=next.Prepare();
+   return next.preparing;
+  }catch{CancelShell();return Task.FromResult(false);}
+ }
+ static BlankShell TakeShell(IntPtr owner,Spot bounds,bool isolated,bool overview){
+  var item=pendingShell;
+  if(item==null)return null;
+  try{
+   if(overview&&item.Matches(owner,bounds,isolated)){
+    item.Claim();pendingShell=null;return item;
+   }
+  }catch{}
+  CancelShell();return null;
+ }
  public static async void Warm(){
   if(creating!=null||recent!=null)return;
   try{await Runtime(false);}catch{}
  }
  public static void Trim(){
+  if(pendingShell!=null&&!pendingShell.Eligible())CancelShell();
   if(recent!=null&&DateTime.UtcNow.Ticks>heldUntil)recent=null;
  }
+ // Controller startup can overlap the previous view's bounded history drain.
+ // The first data request and navigation both wait for the committed filters.
+ async Task ResumeOverview(Task prior){
+  try{
+   await prior;
+   if(!disposed&&!Failed&&!CloseRequested)BeginOverview();
+  }catch(Exception e){Fault(e,"history");}
+ }
  async void Begin(){
+  Task filters=null;
   try{
    if(!stats&&!beam){
-    // Do not start a speculative reader with stale filters when reopening
-    // immediately. Only a previous dashboard on this UI thread can delay this.
     var prior=closingOverview;
-    if(!ToolOnly&&prior!=null&&!prior.IsCompleted)await prior;
-    if(disposed)return;
-    BeginOverview();
+    if(!ToolOnly&&prior!=null&&!prior.IsCompleted)filters=ResumeOverview(prior);
+    else BeginOverview();
    }
-   env=await Runtime(test);if(disposed)return;
-   var opts=env.CreateCoreWebView2ControllerOptions();opts.ProfileName="Powertools";opts.IsInPrivateModeEnabled=true;
-   opts.DefaultBackgroundColor=beam?Color.FromArgb(0,0,0,0):area.light?Color.White:Color.FromArgb(10,10,12);
-   CoreWebView2Controller ctrl;
-   if(beam)ctrl=await env.CreateCoreWebView2CompositionControllerAsync(surface.Handle,opts);
-   else ctrl=await env.CreateCoreWebView2ControllerAsync(surface.Handle,opts);
-   if(disposed){ctrl.Close();return;}
-   controller=ctrl;web=ctrl.CoreWebView2;
+   CoreWebView2Controller ctrl=null;
+   var waiting=reserved;
+   if(waiting!=null){
+    try{
+     if(await waiting.preparing&&!disposed&&!Failed){
+      ctrl=waiting.Take();
+      if(ctrl!=null){env=waiting.runtime;AdoptedShell=true;}
+     }
+    }catch{ctrl=null;}
+    finally{reserved=null;waiting.Dispose();}
+   }
+   if(disposed||Failed){if(ctrl!=null)ctrl.Close();return;}
+   if(ctrl==null){
+    env=await Runtime(test);if(disposed||Failed)return;
+    var opts=env.CreateCoreWebView2ControllerOptions();opts.ProfileName="Powertools";opts.IsInPrivateModeEnabled=true;
+    opts.DefaultBackgroundColor=beam?Color.FromArgb(0,0,0,0):area.light?Color.White:Color.FromArgb(10,10,12);
+    if(beam)ctrl=await env.CreateCoreWebView2CompositionControllerAsync(surface.Handle,opts);
+    else ctrl=await env.CreateCoreWebView2ControllerAsync(surface.Handle,opts);
+   }
+   if(disposed||Failed){ctrl.Close();return;}
+   controller=ctrl;
+   if(filters!=null){
+    if(!filters.IsCompleted)ctrl.IsVisible=false;
+    await filters;
+    if(disposed)return;
+    if(Failed||CloseRequested){Dispose();return;}
+   }
+   web=ctrl.CoreWebView2;
    ctrl.AllowExternalDrop=!beam&&!stats;
    // Child bounds are UIA device pixels. Leave rasterization to the browser compositor.
    ctrl.BoundsMode=CoreWebView2BoundsMode.UseRawPixels;
@@ -564,6 +733,7 @@ internal sealed partial class CommunityPage:IDisposable {
      Denied++;e.Response=env.CreateWebResourceResponse(new MemoryStream(new byte[0]),403,"Local only","Content-Type: text/plain\r\n");
     }
    };
+   if(AdoptedShell)settings.IsScriptEnabled=true;
    ctrl.IsVisible=true;web.Navigate(start);
   }catch(Exception e){if(env==recent)recent=null;Fault(e,"startup");}
  }
@@ -797,6 +967,7 @@ internal sealed partial class CommunityPage:IDisposable {
  }
  public void Dispose(){
   if(destroyed)return;destroyed=true;disposed=true;draining=false;
+  if(reserved!=null){reserved.Dispose();reserved=null;}
   ReleaseReaders();
   if(composited!=null){composited.Dispose();composited=null;}
   try{if(controller!=null)controller.Close();}catch{}

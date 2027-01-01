@@ -182,7 +182,8 @@ const mapRows=s.slice(begin+component.length,finish);
 const pricedRows=mapRows
  .replace('const rates=new Map;','const pricingMode=globalThis.__ptSuite?.options().pricingMode==="promo"?"promo":"standard",rates=new Map,peerModels=new Set;')
  .replace('const rate=H.long&&Te+_e>272000?H.long:H;', 'let rate=H.long&&Te+_e>272000?H.long:H;if(rate.input==null&&typeof deviceId==="string"&&deviceId&&deviceId!=="local"){const quote=globalThis.__ptMoney.reference(Ft,ut,pricingMode);if(quote){rate=quote;peerModels.add(Ft)}}')
- .replace('.map(ut=>pu(ut,E))','.map(ut=>{const codex=pu(ut,E);if(codex.input!=null||!peerModels.has(ut))return codex;const row=globalThis.__ptMoney.referenceTable(ut);return row?{...row,model:codex.model,peerReference:true}:codex})');
+ .replace('.map(ut=>pu(ut,E))','.map(ut=>{const codex=pu(ut,E);if(codex.input!=null||!peerModels.has(ut))return codex;const row=globalThis.__ptMoney.referenceTable(ut);return row?{...row,model:codex.model,peerReference:true}:codex})')
+ .replace('...Q.map(ut=>ut.model)','...rates.keys()');
 if(!pricedRows.includes('__ptMoney.reference(')||!pricedRows.includes('__ptMoney.referenceTable('))throw Error('Missing peer rate adapter');
 function drillDashboard(data,filter){
  const range=filter?.dateWindow;
@@ -201,21 +202,184 @@ patch('Ct=W&&(Ht.overviewSummaryRangeKey?.(me,W)??JSON.stringify(W))','Ct=W&&(W.
 patch('Ht.summarizeRequests(me,W,xt,{source:Vt})','globalThis.__ptCache.summary(me,W,xt,Vt)');
 patch('Ht.summarizeModelVariants(ua.requests)','globalThis.__ptCache.variants(ua.requests)');
 patch('rt=Ht.summarizeProjects(d.requests||[])','rt=globalThis.__ptCache.projects(d.requests||[])');
+
+// The snapshot is immutable. Keep the capability array stable across child
+// renders so switching filters or expanding a row doesn't rebuild summaries.
+patch('o.capabilities=()=>({...O,models:(x.catalog||[]).flatMap(Q=>Q.efforts.map(ut=>({modelId:Q.model+" ("+ut+")"})))});',
+ 'const catalogModels=_a(()=>(x.catalog||[]).flatMap(Q=>Q.efforts.map(ut=>({modelId:Q.model+" ("+ut+")"}))),[x.catalog]);o.capabilities=()=>({...O,models:catalogModels});');
+patch('Zt=d&&tt!=null&&Se.some(N=>Lr(N)===tt)?tt:null,he=Zt?Se.filter(N=>Lr(N)===Zt):Se,',
+ 'Zt=_a(()=>d&&tt!=null&&Se.some(N=>Lr(N)===tt)?tt:null,[d,tt,Se]),he=_a(()=>Zt?Se.filter(N=>Lr(N)===Zt):Se,[Zt,Se]),');
+patch('P=N?Se.filter(Ge=>(!Zt||Lr(Ge)===Zt)&&(!Qt||modelSet.has(Yr(Ge)))):Se,',
+ 'P=Qt?he.filter(Ge=>modelSet.has(Yr(Ge))):he,');
+patch('Ht.summarizeRequests(Se.filter(Ge=>Lr(Ge)===Zt),W,xt,{source:Vt})',
+ 'Ht.summarizeRequests(he,W,xt,{source:Vt})');
+patch('Ht.summarizeProjects(Se).find(N=>N.id===Zt)','globalThis.__ptCache.projects(Se).find(N=>N.id===Zt)');
+
+// A raw model mapping one-to-one to its response and normalized ID cannot
+// have a response variant or a routing switch. Hand any ambiguity (aliases,
+// numeric IDs, unusual keys or mixed rows) to the original statistics code.
+function directResponses(rows){
+ if(!Array.isArray(rows)||rows.length<64)return false;
+ const raw=new Set(),ids=new Set();
+ for(const row of rows){
+  const model=row?.model;
+  if(typeof model!=='string'||!model||row.responseModel!==model||typeof row.modelEnum==='number')return false;
+  if(raw.has(model))continue;
+  const id=io(model).id;
+  if(!id||id.includes(':')||ids.has(id))return false;
+  raw.add(model);ids.add(id);
+ }
+ return true;
+}
+patch('function Yw(t=[]){let e=[],a=new Map;',directResponses.toString()+'function Yw(t=[]){if(directResponses(t))return new Map;let e=[],a=new Map;');
+patch('function $w(t=[],{accountTimeline:e=[],switchToleranceMs:a=15e3}={}){let n=new Map;',
+ 'function $w(t=[],{accountTimeline:e=[],switchToleranceMs:a=15e3}={}){let n=new Map;if(directResponses(t))return n;');
+
+// Whole-request samples already pass the upstream outlier test because
+// their whole-response speed equals their measured speed. Keep the original
+// sort and quartiles for streams and any other samples needing that test.
+patch('if(s.length<o)return s;let c=s.map(k=>k.tps).sort((k,C)=>k-C)',
+ 'if(s.length<o||!t.length&&s.every(k=>k.wholeTps!=null&&k.wholeTps>=k.tps*.5))return s;let c=s.map(k=>k.tps).sort((k,C)=>k-C)');
+
+// Resolve repeated local project paths once per aggregation, never across
+// snapshots. Imported rows with distinct names keep the upstream behavior.
+patch('function Uw(t=[]){let e=new Map;', 'function Uw(t=[]){let e=new Map;const identities=new Map,calendar=new Date(0);');
+patch('let o=Lb(i),r=e.get(o.id);', 'const key=i.projectPath;let o;if(typeof key==="string"&&key===i.projectName){o=identities.get(key);if(!o){o=Lb(i);identities.set(key,o)}}else o=Lb(i);let r=e.get(o.id);');
+// Only the Set size is displayed. A local calendar date is an exact unique
+// key even over daylight-saving transitions, without formatting every row.
+replaceSection('let g=new Date(i.timestampMs),f=', 'r._activeDays.add(f)',
+ 'calendar.setTime(i.timestampMs);let f=(calendar.getFullYear()*12+calendar.getMonth())*32+calendar.getDate();');
+
+// Currency and token units are read once for each render. Keep only the
+// locale-independent formatter instances, never a saved copy of preferences.
+patch('function iv(t){let e=()=>Uf,',
+ 'function iv(t){let compactFormat,exactFormat;const tableFormats=opts=>({s:value=>s(value,opts),c:value=>c(value,opts)});let e=()=>Uf,');
+patch('s=d=>{if(d==null||!Number.isFinite(Number(d)))return"-";let h=Number(d),b=t.options?.()||{};',
+ 's=(d,opts)=>{if(d==null||!Number.isFinite(Number(d)))return"-";let h=Number(d),b=opts||t.options?.()||{};');
+patch('return h.toLocaleString("en-US",{maximumFractionDigits:2})',
+ 'return(exactFormat??=new Intl.NumberFormat("en-US",{maximumFractionDigits:2})).format(h)');
+patch('return new Intl.NumberFormat("en-US",{notation:"compact",maximumFractionDigits:2}).format(h)',
+ 'return(compactFormat??=new Intl.NumberFormat("en-US",{notation:"compact",maximumFractionDigits:2})).format(h)');
+patch('c=d=>{if(d==null||!Number.isFinite(Number(d)))return"-";let h=o(),b=i[h]',
+ 'c=(d,opts)=>{if(d==null||!Number.isFinite(Number(d)))return"-";let h=opts?(Object.hasOwn(i,opts.currency)?opts.currency:"USD"):o(),b=i[h]');
+patch('pn=kt?$f():null,Fa=[','pn=kt?$f():null,{s,c}=tableFormats(T),Fa=[');
+patch('return l(fv,{errors:h});let ua=', 'return l(fv,{errors:h});let {s,c}=tableFormats(he),ua=');
+
+// Preserve catalog order, first price wins and all peer flags, even when
+// two model aliases point to the same price row.
+function priceIndex(rates,efforts){
+ const byName=new Map(),peers=new Set();
+ for(const row of rates){
+  if(!byName.has(row.model))byName.set(row.model,row);
+  if(row.peerReference)peers.add(row.model);
+ }
+ const names=new Set();
+ for(const name of byName.keys())if(!efforts.size||efforts.has(name)||peers.has(name))names.add(name);
+ for(const name of efforts.keys())names.add(name);
+ return {byName,names:[...names]};
+}
+patch('function zv({dashboard:d}){',priceIndex.toString()+'function zv({dashboard:d}){');
+patch('F=R.map(tt=>tt.model),ft=_.size>0?[...new Set([...F.filter(tt=>_.has(tt)||R.some(rate=>rate.model===tt&&rate.peerReference)),..._.keys()])]:[...new Set(F)]',
+ '{byName:rateIndex,names:ft}=priceIndex(R,_)');
+patch('R.find(pt=>pt.model===tt)','rateIndex.get(tt)');
+patch('R.find(zt=>zt.model===tt)','rateIndex.get(tt)');
 // Cache the event search/filter data by the same request array as the upstream table.
 const eventStart=s.indexOf('if(!z){let M=new Set,Bt=new Map,Gt=typeof Ht.classifyModelRouting');
 const eventEnd=s.indexOf('let{models:_,anomalies:Z}=z',eventStart);
 if(eventStart<0||eventEnd<eventStart||eventEnd-eventStart>3000)throw Error('Unexpected event index');
 const indexRows=s.slice(eventStart,eventEnd);
+// Keep the compact source/account/device facts alongside the existing event
+// index. In particular, the error picker must also list sources that appear
+// only on successful rows, without copying every request into the error list.
+function eventHelpers(source){
+ const errorLists=new WeakMap(),sourceSets=new WeakMap();
+ function projectId(row,ids,lookup){
+  const value=row?.projectPath;
+  if(typeof value!=='string'||value!==row.projectName)return lookup(row);
+  if(!ids.has(value))ids.set(value,lookup(row));
+  return ids.get(value);
+ }
+ function errorsFor(rows){
+  let value=errorLists.get(rows);
+  if(!value){
+   value=rows.filter(row=>row?.error&&String(row.error).trim());
+   for(let i=1;i<value.length;i++){
+    if((value[i].timestampMs||0)>(value[i-1].timestampMs||0)){
+     value.sort((a,b)=>(b.timestampMs||0)-(a.timestampMs||0));
+     break;
+    }
+   }
+   errorLists.set(rows,value);
+  }
+  return value;
+ }
+ function sources(rows){
+  let result=sourceSets.get(rows);
+  if(!result){
+   result=new Set;
+   for(const row of rows)result.add(source(row));
+   sourceSets.set(rows,result);
+  }
+  return result;
+ }
+ // One hit per mounted table. Discard the previous query and result on the
+ // next edit, snapshot replacement or unmount. No persisted query history.
+ function createFilter(){
+  let last,filtered;
+  return (keys,run)=>{
+   if(last&&keys.every((v,i)=>Object.is(v,last[i])))return filtered;
+   filtered=run();last=keys;return filtered;
+  };
+ }
+ return {errorsFor,sources,sourceSets,createFilter,projectId};
+}
+const extendedIndex=indexRows
+ .replace('if(!z){let M=new Set','if(!z){const accounts=new Set,devices=new Map,sources=new Set;let unattributed=false;let M=new Set')
+ .replace('se[Ya]={email:ai', 'if(ai)accounts.add(ai);else unattributed=true;sources.add(hn);if(Ve?.deviceId&&!devices.has(Ve.deviceId))devices.set(Ve.deviceId,Ve);se[Ya]={email:ai')
+ .replace('z={models:[...M]', 'eventTools.sourceSets.set(T,sources);z={accounts,devices:[...devices.values()],unattributed,sources,projects:new Map,models:[...M]');
+if(!extendedIndex.includes('accounts.add(ai)')||!extendedIndex.includes('sourceSets.set(T,sources)')||!extendedIndex.includes('const accounts=new Set'))throw Error('Unexpected event metadata');
 patch('function vv({dashboard:d,errors:h=!1,initialFilter:b=null}){',
- 't.prepareEvents=(T,h=false)=>{let z=Kf.get(T);'+indexRows+'return z};function vv({dashboard:d,errors:h=!1,initialFilter:b=null}){');
-patch('z=Kf.get(T);'+indexRows+'let{models:_,anomalies:Z}=z','z=t.prepareEvents(T,h);let{models:_,anomalies:Z}=z');
+ 'const eventTools=('+eventHelpers.toString()+')($o);t.prepareEvents=(T,h=false)=>{let z=Kf.get(T);'+extendedIndex+'return z};function vv({dashboard:d,errors:h=!1,initialFilter:b=null}){');
+patch('z=Kf.get(T);'+indexRows+'let{models:_,anomalies:Z}=z','z=t.prepareEvents(T,h),filterEvents=_a(eventTools.createFilter,[T]);let{models:_,anomalies:Z}=z');
+patch('T=_a(()=>h?[...(d?.errors||[]).filter(', 'T=_a(()=>h&&!q?.errors?.length?eventTools.errorsFor(d?.errors||f):h?[...(d?.errors||[]).filter(');
+patch('Lt=Zf(d,T,qt),Vt=T.some(M=>!String(M?.accountEmail||"").trim())',
+ 'Lt=Zf(d,z.accounts,qt,!0),Vt=z.unattributed');
+patch('ge=!!(qt&&T.some(M=>String(M?.accountEmail||"").trim().toLowerCase()===qt))','ge=!!(qt&&z.accounts.has(qt))');
+patch('Ct=Bf(d,T),oe=!wt','Ct=Bf(d,z.devices),oe=!wt');
+patch('Yf(h?[...T,...d?.requests||[]]:T)','Yf(h?new Set([...z.sources,...eventTools.sources(d?.requests||f)]):z.sources)');
+patch('Ht.summarizeProjects(T).find(M=>M.id===J)','globalThis.__ptCache.projects(T).find(M=>M.id===J)');
+patch('hn=!J||Lr(M)===J','hn=!J||eventTools.projectId(M,z.projects,Lr)===J');
 patch('Ht.annotateModelRoutingSwitches(T,{accountTimeline:d?.accountSwitchTimestamps||[]})',
  'globalThis.__ptCache.routing(T)');
 patch('let Qe=T.filter((M,Bt)=>{let{email:Gt,source:Ke,routing:se}=z.rows[Bt]',
- 'let Qe=Jt==="all"&&ha==="all"&&nt==="all"&&!J&&!mt&&F==="all"&&!Nt&&(h||at==="all")&&rt==="all"&&!ba?T:T.filter((M,Bt)=>{let{email:Gt,source:Ke,routing:se}=z.rows[Bt]');
-// Show the viewport first, then finish the original 50-row page after its entrance.
+ 'let Qe=filterEvents([Jt,ha,nt,J,mt,F,Nt,h,at,rt,ba,q?.conversationId,Z,R],()=>Jt==="all"&&ha==="all"&&nt==="all"&&!J&&!mt&&F==="all"&&!Nt&&(h||at==="all")&&rt==="all"&&!ba?T:T.filter((M,Bt)=>{let{email:Gt,source:Ke,routing:se}=z.rows[Bt]');
+patch('(!ba||z.searches[Bt].includes(ba))}),pn=',
+ '(!ba||searchText(M,Bt).includes(ba))})),pn=');
+// Allocate normalized search text only for rows that passed the other
+// predicates. Leave the upstream concatenation and substring match intact.
+patch('ba&&!z.searches&&(z.searches=T.map((M,Bt)=>{let{email:Gt,source:Ke,routing:se,compaction:Ya}=z.rows[Bt];return',
+ 'if(ba&&!z.searches)z.searches=new Array(T.length);const searchText=(M,Bt)=>{if(z.searches[Bt]!==undefined)return z.searches[Bt];let{email:Gt,source:Ke,routing:se,compaction:Ya}=z.rows[Bt];return z.searches[Bt]=');
+patch('.toLowerCase()}));let Qe=filterEvents(','.toLowerCase()};let Qe=filterEvents(');
+// Let the first viewport paint and then complete the 50-row page. A bounded
+// fallback also covers suspended frames and hidden or reduced-motion hosts.
+function finishViewport(finish){
+ let raf,timer,done=false;
+ function complete(){
+  if(done)return;
+  done=true;
+  if(raf!=null)globalThis.cancelAnimationFrame?.(raf);
+  finish(false);
+ }
+ timer=setTimeout(complete,80);
+ raf=globalThis.requestAnimationFrame?.(()=>{
+  if(done)return;
+  clearTimeout(timer);
+  timer=setTimeout(complete,0);
+ });
+ return ()=>{done=true;clearTimeout(timer);if(raf!=null)globalThis.cancelAnimationFrame?.(raf)};
+}
 patch('function vv({dashboard:d,errors:h=!1,initialFilter:b=null}){let q=t.state()',
- 'function vv({dashboard:d,errors:h=!1,initialFilter:b=null}){const [pendingRows,finishRows]=B.useState(true);B.useEffect(()=>{const id=setTimeout(()=>finishRows(false),185);return()=>clearTimeout(id)},[]);let q=t.state()');
+ finishViewport.toString()+'function vv({dashboard:d,errors:h=!1,initialFilter:b=null}){const [pendingRows,finishRows]=B.useState(true);B.useEffect(()=>finishViewport(finishRows),[]);let q=t.state()');
 patch('...Qe.slice(0,kt).map((M,Bt)=>{let Gt=h?null:Z.get(M.id)',
  '...Qe.slice(0,pendingRows&&kt===50?Math.min(kt,Math.max(14,Math.ceil(innerHeight/40))):kt).map((M,Bt)=>{let Gt=h?null:Z.get(M.id)');
 // Keep only the latest overview mounted while its records and controls are unchanged.

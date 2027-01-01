@@ -23,12 +23,22 @@ const safeText=(value,limit=2400)=>String(value??'').replace(/[\x00-\x08\x0B\x0C
  .replace(/(https?:\/\/)[^/\s@]+@/gi,'$1[隐藏]@')
  .replace(credentials,'[隐藏]').slice(0,limit);
 const num=(x,n=0)=>Number.isSafeInteger(x)&&x>=0?x:n;
-function openDb(){
+// One read snapshot for both the identity check and the caller's selection.
+// Do not keep an open handle or reuse an identity across requests.
+export function openDb(allowEmpty=false){
  const db=dbFor('state_5');if(!db)throw Error('NO_INDEX');
  try{
-  const ids=db.prepare('SELECT creator_account_id,creator_user_id FROM threads WHERE creator_account_id IS NOT NULL AND creator_user_id IS NOT NULL GROUP BY creator_account_id,creator_user_id LIMIT 2').all();
-  if(ids.length!==1)throw Error(ids.length?'MULTI_SCOPE':'NO_INDEX');
-  return {db,scope:hash(JSON.stringify(ids[0])).slice(0,28)};
+  // A bounded, connection-local read mapping. Unsupported builds use normal I/O.
+  try{db.exec('PRAGMA mmap_size=33554432')}catch{}
+  db.exec('BEGIN');
+  const ids=db.prepare('SELECT DISTINCT creator_account_id COLLATE BINARY AS creator_account_id,creator_user_id COLLATE BINARY AS creator_user_id FROM threads WHERE creator_account_id IS NOT NULL AND creator_user_id IS NOT NULL LIMIT 2').all();
+  if(ids.length>1)throw Error('MULTI_SCOPE');
+  const id=ids[0];
+  if(!id||!String(id.creator_account_id).trim()||!String(id.creator_user_id).trim()){
+   if(allowEmpty)return {db,scope:''};
+   throw Error('NO_INDEX');
+  }
+  return {db,scope:hash(JSON.stringify(id)).slice(0,28)};
  }catch(e){db.close();throw e}
 }
 export function currentScope(){const {db,scope}=openDb();db.close();return scope}

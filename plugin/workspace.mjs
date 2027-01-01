@@ -198,7 +198,7 @@ const scopedActions=new Set([
 // Only the explicit save branch may create a directory or update a file.
 const multiplierPlans=['Pro Lite','Pro','Pro Max'];
 const historyLimit=12288;
-let historyReceipt=null,historyOperation=null;
+let historyReceipt=null,historyOperation=null,feeOperation=null;
 function exactObject(value,allowed){
  return value&&typeof value==='object'&&!Array.isArray(value)&&Object.keys(value).every(k=>allowed.includes(k));
 }
@@ -253,10 +253,14 @@ function historyStore(scope,create=false){
 function checkWeeks(values,receipt){
  for(const item of values.weeks){
   const period=receipt.history.periods.find(row=>row.reset===item.reset);
-  // Preserve an unchanged older override if the latest scan no longer covers it.
-  if(!period&&receipt.values.weeks.some(w=>w.reset===item.reset&&w.plan===item.plan&&w.multiplier===item.multiplier))continue;
-  if(!period||period.key!==String(item.reset)||period.plan!==item.plan||
-     period.flags?.some(flag=>flag==='mixed_plans'||flag==='conflict'))throw Error('INVALID_DATA');
+  const conflict=period?.flags?.some(flag=>flag==='mixed_plans'||flag==='conflict');
+  // An existing override can remain dormant when its real period drops out
+  // of the scan or becomes ambiguous. Only an exact, unchanged row may pass.
+  if(!period||conflict){
+   if(receipt.values.weeks.some(w=>w.reset===item.reset&&w.plan===item.plan&&w.multiplier===item.multiplier))continue;
+   throw Error('INVALID_DATA');
+  }
+  if(period.key!==String(item.reset)||period.plan!==item.plan)throw Error('INVALID_DATA');
  }
 }
 // Remember only recent observation keys and one history result, never a
@@ -281,17 +285,37 @@ function rememberObservation(value){
  }
  return value;
 }
+// One page can be closed and reopened on exactly the same observation. An old
+// cancellation must match the specific read, not just the quota snapshot.
+function cancelRead(operation,p){
+ const cancelled=!!operation?.controller&&!operation.controller.signal.aborted&&
+  operation.snapshotId===p.snapshotId&&operation.requestId===p.requestId&&
+  (!p.historyScopeId||operation.historyScopeId===p.historyScopeId);
+ if(cancelled)operation.controller.abort();
+ return {snapshotId:p.snapshotId,cancelled};
+}
+async function quotaFees(p){
+ if(p.cancel===true)return cancelRead(feeOperation,p);
+ if(feeOperation&&!feeOperation.controller.signal.aborted)throw Error('BUSY');
+ const controller=new AbortController(),operation={snapshotId:p.snapshotId,requestId:p.requestId,controller};
+ feeOperation=operation;
+ try{
+  const {quotaOverview}=await import('./quota-page.mjs');
+  if(controller.signal.aborted)throw Error('CANCELLED');
+  const query={enrich:true,signal:controller.signal};
+  if(p.snapshotId)query.snapshotId=p.snapshotId;
+  const result=await quotaOverview(query);
+  if(controller.signal.aborted)throw Error('CANCELLED');
+  return rememberObservation(result);
+ }finally{if(feeOperation===operation)feeOperation=null}
+}
 async function quotaHistory(p){
  const {snapshotId,historyScopeId}=p,saving=Object.hasOwn(p,'save'),values=saving?multiplierSettings(p.save):null;
- if(p.cancel===true){
-  const cancelled=!!historyOperation?.controller&&historyOperation.snapshotId===snapshotId&&
-   (!historyScopeId||historyOperation.historyScopeId===historyScopeId);
-  if(cancelled)historyOperation.controller.abort();
-  return {snapshotId,cancelled};
- }
- if(historyOperation)throw Error('BUSY');
+ if(p.cancel===true)return cancelRead(historyOperation,p);
+ if(historyOperation&&!historyOperation.controller?.signal.aborted)throw Error('BUSY');
  const controller=saving?null:new AbortController();
- historyOperation={snapshotId,historyScopeId,controller};
+ const operation={snapshotId,historyScopeId,requestId:p.requestId,controller};
+ historyOperation=operation;
  const active=()=>{if(controller?.signal.aborted)throw Error('CANCELLED')};
  try{
   const scope=requireScope(),receipt=historyReceipt;
@@ -343,9 +367,9 @@ async function quotaHistory(p){
   historyReceipt={scope,snapshotId:raw.snapshotId,binding,raw,history,values:next,loadedAt:reuse?receipt.loadedAt:Date.now()};
   return reply;
  }catch(err){
-  if(err.message!=='INVALID_DATA')historyReceipt=null;
+  if(err.message!=='INVALID_DATA'&&!controller?.signal.aborted)historyReceipt=null;
   throw err;
- }finally{historyOperation=null}
+ }finally{if(historyOperation===operation)historyOperation=null}
 }
 async function rpc(cli,method,params,titleGuard=null){
  if(!cli||!path.isAbsolute(cli)||path.basename(cli).toLowerCase()!=='codex.exe'||!['thread/fork','thread/name/set','thread/start'].includes(method))throw Error('NO_CLI');
@@ -423,18 +447,22 @@ async function dispatchHost({op,key='',selected=null,body='{}',cli=null,profile=
    // The view can bind enrichment to an observation, never supply usage or prices.
    // A malformed ticket must not degrade into an unbound legacy request.
    const linked=Object.hasOwn(p,'snapshotId'),enrich=p.enrich===true;
+   const tagged=Object.hasOwn(p,'requestId');
+   if(tagged&&(!linked||typeof p.requestId!=='string'||!/^q-[1-9][0-9]{0,14}$/.test(p.requestId)||Object.hasOwn(p,'save')))throw Error('INVALID_DATA');
    if(p.history===true){
-    if(body.length>historyLimit||!exactObject(p,['history','snapshotId','historyScopeId','save','refresh','cancel'])||
+    if(body.length>historyLimit||!exactObject(p,['history','snapshotId','historyScopeId','requestId','save','refresh','cancel'])||
        !historyKey(p.snapshotId)||Object.hasOwn(p,'historyScopeId')&&!historyKey(p.historyScopeId)||
        Object.hasOwn(p,'cancel')&&(p.cancel!==true||Object.hasOwn(p,'save')||Object.hasOwn(p,'refresh'))||
        Object.hasOwn(p,'refresh')&&(p.refresh!==true||Object.hasOwn(p,'save')))throw Error('INVALID_DATA');
     return quotaHistory(p);
    }
-   if(Object.keys(p).some(k=>k!=='enrich'&&k!=='snapshotId')||
+   if(!exactObject(p,['enrich','snapshotId','requestId','cancel'])||
+      Object.hasOwn(p,'cancel')&&(!tagged||p.cancel!==true)||
       (Object.hasOwn(p,'enrich')&&typeof p.enrich!=='boolean')||
       (linked&&(!enrich||typeof p.snapshotId!=='string'||!/^[0-9a-f]{24}$/.test(p.snapshotId))))throw Error('INVALID_DATA');
+   if(enrich)return quotaFees(p);
    const {quotaOverview}=await import('./quota-page.mjs');
-   return rememberObservation(await quotaOverview(linked?{enrich,snapshotId:p.snapshotId}:{enrich}));
+   return rememberObservation(await quotaOverview());
   }
   case 'titleGrant':{
    if(isolated||p.confirmed!==true)throw Error('CANCELLED');
@@ -584,13 +612,13 @@ if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href){
  // real connection, or defer the initial lock to its first scoped request.
  if(!isolated)try{requireScope()}catch{}
  const rl=createInterface({input:process.stdin,crlfDelay:Infinity});
- let queue=Promise.resolve(),closing=false,depth=0,historyJob=null;
+ let queue=Promise.resolve(),closing=false,depth=0,historyJob=null,feeJob=null;
  const write=x=>{if(!closing)process.stdout.write(JSON.stringify(x)+'\n')};
  const titleGate=createTitleGate(line=>{
   if(closing||process.stdin.destroyed||process.stdin.readableEnded)throw Error('CANCELLED');
   process.stdout.write(line+'\n');
  });
- const stop=()=>{if(closing)return;closing=true;historyOperation?.controller?.abort();titleGate.cancel();cancelTask()};
+ const stop=()=>{if(closing)return;closing=true;feeOperation?.controller.abort();historyOperation?.controller?.abort();titleGate.cancel();cancelTask()};
  process.stdin.once('end',stop);
  process.stdin.once('close',stop);
  process.stdin.once('error',stop);
@@ -619,18 +647,25 @@ if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href){
    const input=JSON.parse(Buffer.from(line.replace(/^\ufeff/,''),'base64').toString('utf8'));
    ticket=input.ticket;if(!/^[a-z0-9-]{1,35}$/i.test(ticket))continue;
    if(input.op==='taskStatus'||input.op==='cancelTask'){await answer(input);continue}
-   // History yields while reading older files. Keep quick quota and enrichment
-   // requests on the normal queue, with at most one separate history reader.
+   // Both ledger passes yield. Never queue navigation, quick readings or
+   // cancellation behind either pass. Keep one reader of each kind at most.
    const quota=input.op==='quotaOverview'&&typeof input.body==='string'&&input.body.length<=historyLimit?JSON.parse(input.body):null;
    if(quota?.history===true){
     if(quota.cancel===true){await answer(input);continue}
+    if(historyJob&&historyOperation?.controller?.signal.aborted)await historyJob;
     if(historyJob)throw Error('BUSY');
     historyJob=answer(input).finally(()=>{historyJob=null});continue;
+   }
+   if(quota?.enrich===true){
+    if(quota.cancel===true){await answer(input);continue}
+    if(feeJob&&feeOperation?.controller.signal.aborted)await feeJob;
+    if(feeJob)throw Error('BUSY');
+    feeJob=answer(input).finally(()=>{feeJob=null});continue;
    }
    if(depth>=30)throw Error('BUSY');
    depth++;
    queue=queue.then(()=>answer(input)).finally(()=>{depth--});
   }catch(err){fail(ticket,err)}
  }
- await Promise.all([queue,historyJob]);
+ await Promise.all([queue,historyJob,feeJob]);
 }

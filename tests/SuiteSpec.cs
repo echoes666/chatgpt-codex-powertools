@@ -771,12 +771,30 @@ class SuiteSpec {
   const string check=@"(()=>{
    const root=__ROOT__,page=root?.querySelector('.pt-page');
    if(!page)return false;
-   const bad=/(?:5|五)\s*(?:小时|小時)|(?:^|[^\d.])5\s*[-‑]?\s*(?:hours?\b|h\b)|双环|双额度环|双周期额度|短周期额度|short[- ]window|dual quota/i;
-   if(bad.test(page.innerText))return false;
+   // An observed duration and a quota window can be printed in the same
+   // paragraph. Match the whole number and its local label, not the final
+   // digit of a duration, and never skip the rest of an observation.
+   const bad=value=>{
+    if(/双环|双额度环|双周期额度|短周期额度|短窗(?:口)?|short[- ]window|dual quota/i.test(value))return true;
+    const period=/(?<![\d.．０-９零一二三四五六七八九十百千])(?<!\d[,，])(?:[5五５]\s*(?:小时|小時)|(?:5|five)\s*[-‑]?\s*(?:hours?\b|h\b))/gi;
+    for(const line of value.split(/\r?\n/))for(const match of line.matchAll(period)){
+     const before=line.slice(0,match.index).trimEnd(),after=line.slice(match.index+match[0].length).trimStart();
+     if(/^(?:限[额額]|[额額]度|配[额額]|窗口|上限|周期|剩[余餘]|重置|(?:和|与|與|或|及)\s*[周週]|(?:quota|limits?|window|allowance|remaining|reset|and weekly)\b)/i.test(after))return true;
+     if(/(?:跨度|时长|時長|耗时|间隔|span|duration|elapsed)\s*[:：]?\s*$/i.test(before))continue;
+     if(/(?:限[额額]|[额額]度|配[额額]|窗口|周期|quota|limits?|window|allowance)\s*[:：/·(（-]?\s*$/i.test(before)||
+        /^(?:\d+(?:\.\d+)?%|[·/|]\s*(?:[周週]|weekly))/i.test(after)||
+        (!before&&!after))return true;
+    }
+    return false;
+   };
+   const control=id=>/^(?:pt-quota-.*short-|pt-quota-short-|agy-quota-burn-trigger-active-\d+-1$|agy-dual-quota-ring$|agy-composer-halo-window|pt-option-quotaWindow|agy-setting-row-quotaWindow|pt-beam-quota-window|pt-beam-quota-period|agy-setting-row-composerQuotaHaloWindow)/.test(id);
+   if(['15小时','跨度 71.5 小时','本机观测 · 跨度 5 小时','Local readings · Span 5 h','耗时 5 小时','5 分钟缓存'].some(bad)||
+      !['5 小时限额','五小時限額','5H','5-hour limit','5 小时和周限额','短窗','双环','周限额，5 小时限额','跨度 5 小时 · 5 小时限额'].every(bad)||
+      !['pt-quota-short-0','pt-quota-chart-short-0','agy-dual-quota-ring','pt-option-quotaWindow'].every(control)||
+      control('pt-quota-weekly-0')||bad(page.innerText))return false;
    const props=['aria-label','title','data-pt-tip','placeholder','aria-valuetext'];
-   if(Array.from(root.querySelectorAll('[aria-label],[title],[data-pt-tip],[placeholder],[aria-valuetext]')).some(e=>props.some(p=>bad.test(e.getAttribute(p)||''))))return false;
-   return !Array.from(root.querySelectorAll('[data-testid]')).some(e=>
-    /^(?:pt-quota-.*short-|pt-quota-short-|agy-quota-burn-trigger-active-\d+-1$|agy-dual-quota-ring$|agy-composer-halo-window|pt-option-quotaWindow|agy-setting-row-quotaWindow|pt-beam-quota-window|pt-beam-quota-period|agy-setting-row-composerQuotaHaloWindow)/.test(e.dataset.testid));
+   if(Array.from(root.querySelectorAll('[aria-label],[title],[data-pt-tip],[placeholder],[aria-valuetext]')).some(e=>props.some(p=>bad(e.getAttribute(p)||''))))return false;
+   return !Array.from(root.querySelectorAll('[data-testid]')).some(e=>control(e.dataset.testid));
   })()";
   if(await Js(check.Replace("__ROOT__",tool?"t":"s"))!="true")throw new Exception("short-quota text, hint or control in "+stage);
  }
@@ -836,13 +854,15 @@ class SuiteSpec {
   sealed class Query {
    public bool enrich{get;set;} public bool history{get;set;} public string snapshotId{get;set;}
    public string historyScopeId{get;set;} public bool refresh{get;set;}
-   public bool cancel{get;set;}
+   public bool cancel{get;set;} public string requestId{get;set;}
    public Factors save{get;set;}
   }
   const long WeekMs=604800000L;
   static string Scope(char key){return new string(key,22)+"f0";}
   readonly bool captureHistory;
   public bool EarlierReadCancelled{get;private set;}
+  public bool EarlierLedgerCancelled{get;private set;}
+  readonly System.Collections.Generic.Dictionary<string,Query> reads=new System.Collections.Generic.Dictionary<string,Query>();
   public long Reset(int ago){return at+4*86400000L-ago*WeekMs;}
   static object EmptyHistory(){
    return new{basis="Plus",periods=new object[0],current=(object)null,previous=(object)null,
@@ -873,10 +893,15 @@ class SuiteSpec {
      var q=json.Deserialize<Query>(request.body);
      // Older metric-only cases receive a matching, empty history. Replay
      // tests for prior weeks queue that request behind the ledger instead.
-     object result;
-     if(q.cancel&&q.history&&!q.enrich&&!q.refresh&&q.save==null&&captureHistory&&!EarlierReadCancelled&&
-        q.snapshotId==new string('8',24)&&q.historyScopeId==Scope('8')){
-      EarlierReadCancelled=true;
+     object result;Query prior;
+     // An interruption is a separate message. Acknowledge only the exact read
+     // it names and still deliver the deliberately late original response.
+     if(q.cancel&&q.requestId!=null&&reads.TryGetValue(q.requestId,out prior)&&
+        q.history==prior.history&&q.enrich==prior.enrich&&q.snapshotId==prior.snapshotId&&
+        q.historyScopeId==prior.historyScopeId&&!q.refresh&&q.save==null){
+      reads.Remove(q.requestId);
+      if(q.history&&captureHistory&&q.snapshotId==new string('8',24))EarlierReadCancelled=true;
+      if(q.enrich&&!captureHistory&&q.snapshotId==new string('a',24))EarlierLedgerCancelled=true;
       view.PostWebMessageAsJson(json.Serialize(new{type="suite",ticket=request.ticket,ok=true,result=new{q.snapshotId,cancelled=true}}));
      }else if(q.history&&!q.enrich&&q.save==null&&!captureHistory&&emptyReplies.TryGetValue(q.snapshotId??"",out result)){
       if(q.cancel)result=new{q.snapshotId,cancelled=true};
@@ -895,6 +920,11 @@ class SuiteSpec {
    if(query.cancel||query.enrich!=enrich||query.history!=history||query.snapshotId!=id||String.IsNullOrEmpty(request.ticket))
     throw new Exception("unexpected quota request order or snapshot identity");
    if(history&&query.historyScopeId!=Scope(id[0]))throw new Exception("weekly request lost its history scope");
+   if((history||enrich)&&id!=null&&save==null){
+    if(!System.Text.RegularExpressions.Regex.IsMatch(query.requestId??"",@"^q-[1-9][0-9]{0,14}$")||reads.ContainsKey(query.requestId))
+     throw new Exception("quota read needs a unique request ID");
+    reads.Add(query.requestId,query);
+   }
    if(force&&!query.refresh)throw new Exception("history retry must revalidate cached results");
    if(save==null&&query.save!=null)throw new Exception("unexpected weekly factor change");
    if(save!=null){
@@ -950,8 +980,9 @@ class SuiteSpec {
     emptyReplies[key=='-'?"":new string(key,24)]=answer;
    }
    if(scenario!=null){
-    bool manual=scenario=="manual";
-    payload["weeklyHistory"]=scenario=="empty"?EmptyHistory():Weeks(manual,scenario=="gap");
+    bool manual=scenario=="manual"||scenario=="anchored-manual";
+    payload["weeklyHistory"]=scenario=="empty"?EmptyHistory():scenario=="quality"?QualityWeeks():
+     scenario=="anchored"||scenario=="anchored-manual"?AnchoredHistory(manual):Weeks(manual,scenario=="gap");
     if(manual){
      payload["historySettings"]=new{plans=new System.Collections.Generic.Dictionary<string,double>{{"Pro Max",40}},
       weeks=new[]{new{plan="Pro",reset=Reset(1),multiplier=25}}};
@@ -969,7 +1000,7 @@ class SuiteSpec {
   // Their spent percentages (82% and 37.5%) do not determine either change.
   object Period(int ago,string plan,double reference,double fullUsd,long fullTokens,double spent,bool manual){
    long reset=Reset(ago);
-   bool missing=ago==3,overrideWeek=manual&&ago==1,overridePlan=manual&&ago==0;
+   bool missing=fullTokens==0,overrideWeek=manual&&ago==1,overridePlan=manual&&ago==0;
    double multiplier=overrideWeek?25:overridePlan?40:reference;
    return new{key=reset.ToString(),plan,planKey=plan.Replace(" ","").ToLowerInvariant(),reset,
     start=reset-WeekMs,end=reset,firstAt=reset-WeekMs+1800000,lastAt=ago==0?at:reset-1800000,
@@ -985,6 +1016,84 @@ class SuiteSpec {
    return new{metric,changePct=gap?(double?)null:change,
     direction=gap?"unknown":change>0?"increase":"decrease",confidence=gap?"none":"high",
     relation=gap?null:"weekly",reason=gap?"missing_week":null,flags=new string[0]};
+  }
+  // A complete price sample can still cover too little of the week. Four
+  // fictional requests cost $0.864 over 12 matched percentage points.
+  // Projecting to 100% gives $7.20, or $0.36 per Plus at a factor of 20.
+  object QualityWeeks(){
+   long reset=Reset(1),start=reset-WeekMs,first=start+5*3600000L,last=first+750000L;
+   var flags=new[]{"short_window"};
+   var previous=new{key=reset.ToString(),plan="Pro",planKey="pro",reset,start,end=reset,
+    firstAt=first,lastAt=last,observedSpanMs=last-first,elapsedSpanMs=last-start,periodSpanMs=WeekMs,
+    samples=5,requests=4,pricedRequests=4,isCurrent=false,multiplier=20,referenceMultiplier=20,multiplierSource="reference",
+    netDropPct=12,observedSpentPct=12,unmatchedSpentPct=0,spentPct=12,costSpentPct=12,costCoveragePct=100,
+    usedCostUsd=.864,fullCostUsd=7.2,plusCostUsd=.36,usedTokens=720000,fullTokens=6000000,plusTokens=300000,
+    confidence="low",flags};
+   var periods=new object[]{Period(0,"Pro Max",50,50,96000000,37.5,false),previous,
+    Period(2,"Pro",20,25,32000000,64,false),Period(3,"Pro",20,22,30000000,57,false),
+    Period(4,"Pro",20,24,31000000,52,false)};
+   Func<string,object> excluded=metric=>new{metric,changePct=(double?)null,direction="unknown",confidence="low",relation="weekly",reason="short_window",flags};
+   var costUsd=excluded("costUsd");
+   return new{basis="Plus",periods,current=periods[0],previous,comparison=costUsd,
+    comparisons=new{costUsd,tokens=excluded("tokens")},flags=new string[0],incomplete=false};
+  }
+  public long ShortReset{get{return Reset(2)+3*86400000L;}}
+  object AnchoredPart(long reset,string plan,int reference,int factor,int spent,double cost,long tokens,long first,long last){
+   bool weak=reset==ShortReset,active=reset==Reset(0);
+   double firstUsed=active?12.5:weak?17.5:5;
+   return new{key=reset.ToString(),reset,start=reset-WeekMs,end=reset,isCurrent=reset==Reset(0),
+    firstAt=first,lastAt=last,observedSpanMs=last-first,periodSpanMs=WeekMs,elapsedSpanMs=last-reset+WeekMs,
+    pairedFirstAt=first,pairedLastAt=last,pairedSpanMs=last-first,firstUsedPct=firstUsed,lastUsedPct=firstUsed+spent,
+    firstRemainingPct=100-firstUsed,lastRemainingPct=100-firstUsed-spent,
+    windowState=active?"active":weak?"early_reset":"closed",observationState="partial",
+    plan,planKey=plan.Replace(" ","").ToLowerInvariant(),referenceMultiplier=reference,multiplier=factor,
+    multiplierSource=factor==reference?"reference":"manual",samples=weak?5:12,requests=weak?4:8,pricedRequests=weak?4:8,
+    netDropPct=spent,observedSpentPct=spent,spentPct=spent,unmatchedSpentPct=0,costSpentPct=spent,costCoveragePct=100,
+    usedCostUsd=cost*spent/100,fullCostUsd=cost,plusCostUsd=cost/factor,
+    usedTokens=tokens*spent/100,fullTokens=tokens,plusTokens=(double)tokens/factor,
+    flags=weak?new[]{"short_window"}:new string[0],confidence=weak?"low":"high",
+    included=!weak,costIncluded=!weak,tokenIncluded=!weak,excludedReason=weak?"short_window":null};
+  }
+  object SingleWeek(object period){
+   var one=json.Deserialize<System.Collections.Generic.Dictionary<string,object>>(json.Serialize(period));
+   one["basis"]="Plus";one["parts"]=new[]{period};one["plans"]=new[]{one["plan"]};
+   one["excludedParts"]=0;one["excludedSpentPct"]=0;one["excludedReasons"]=new string[0];
+   return one;
+  }
+  // The native card reports 37.5% used, but only 25 points of this week
+  // were paired with usage. Last week contains three distinct reset IDs.
+  // The healthy pieces contribute 10 and 30 points. Including the 12.5-minute
+  // outlier, or taking an unweighted average, would change both chart values.
+  object AnchoredHistory(bool manual){
+   const long hour=3600000L;
+   long start=Reset(2),end=Reset(1),shortAt=start+53*hour;
+   var current=AnchoredPart(Reset(0),"Pro Max",50,manual?40:50,25,50,96000000,end+hour,at);
+   var first=AnchoredPart(start+48*hour,"Pro Lite",10,10,10,8,10000000,start+hour,start+46*hour);
+   var weak=AnchoredPart(ShortReset,"Pro",20,20,12,7.2,6000000,shortAt,shortAt+750000L);
+   var last=AnchoredPart(end,"Pro",20,manual?25:20,30,28,36000000,start+76*hour,end-hour);
+   var prior=new{basis="Plus",key=end.ToString(),reset=end,start,end,isCurrent=false,
+    plan=(string)null,multiplier=(double?)null,fullCostUsd=(double?)null,fullTokens=(long?)null,
+    plans=new[]{"Pro Lite","Pro"},parts=new[]{last,weak,first},excludedParts=1,excludedSpentPct=12,
+    excludedReasons=new[]{"short_window"},firstAt=start+hour,lastAt=end-hour,observedSpanMs=WeekMs-2*hour,
+    samples=24,requests=16,pricedRequests=16,spentPct=40,costSpentPct=40,costCoveragePct=100,
+    usedCostUsd=9.2,usedTokens=11800000,plusCostUsd=manual?1.04:1.25,plusTokens=manual?1330000:1600000,
+    confidence="low",flags=new[]{"partial_week","multiple_plans"}};
+   var earlier=new[]{23.4,25.6,21.2,22.8,19.0}.Select((price,i)=>
+    AnchoredPart(Reset(i+2),"Pro",20,20,60,price,30000000+i*2000000L,Reset(i+3)+hour,Reset(i+2)-hour)).ToArray();
+   var raw=new[]{current,last,weak,first}.Concat(earlier).ToArray();
+   var grouped=new[]{SingleWeek(current),prior}.Concat(earlier.Select(SingleWeek)).ToArray();
+   double currentCost=manual?1.25:1,currentToken=manual?2400000:1920000;
+   Func<string,double,double,bool,object> delta=(metric,now,before,week)=>new{
+    metric,changePct=(now/before-1)*100,direction=now>before?"increase":"decrease",relation="weekly",
+    reason=(string)null,confidence=week?"low":"medium",flags=week?prior.flags:new[]{"plan_change"}};
+   var costUsd=delta("costUsd",currentCost,manual?1.12:1.4,false);
+   var tokens=delta("tokens",currentToken,manual?1440000:1800000,false);
+   var weekCost=delta("costUsd",currentCost,prior.plusCostUsd,true);
+   var weekTokens=delta("tokens",currentToken,prior.plusTokens,true);
+   var weekly=new{basis="Plus",mode="weekly",anchor=Reset(0),periods=grouped,current=grouped[0],previous=prior,
+    comparison=weekCost,comparisons=new{costUsd=weekCost,tokens=weekTokens},flags=prior.flags,incomplete=false};
+   return new{basis="Plus",periods=raw,current,previous=last,comparison=costUsd,comparisons=new{costUsd,tokens},
+    weekly,flags=new string[0],incomplete=false};
   }
   object Weeks(bool manual,bool gap){
    var periods=new[]{
@@ -1044,6 +1153,7 @@ class SuiteSpec {
    string late=await replay.Begin('a');
    await WeeklyNumbers("loading","","'统计中…'","'计价中…'");
    replay.Reply(await replay.Begin('b'),'b',"ok");
+   if(!replay.EarlierLedgerCancelled)throw new Exception("superseded quota ledger request was not cancelled");
    await WeeklyNumbers("estimate","full",estimate,"'≈'+fx(50)",true);
    replay.Reply(late,'a',"no_usage");
    await Shot("pro-max-full-estimate");
@@ -1166,7 +1276,117 @@ class SuiteSpec {
   if(await Js(script.Replace("__RESET__",replay.Reset(index).ToString()).Replace("__EVENT__",action))!="true")
    throw new Exception("no matching chart hit target");
  }
- static async Task HistoryFactors(QuotaReplay replay,char key){
+ static async Task QualitySelection(QuotaReplay replay,bool tokens){
+  const string check=@"(()=>{
+   const weekly=k=>a('pt-weekly-'+k),plain=el=>(el?.textContent||'').replace(/[\s,]/g,'');
+   const reset=__RESET__,useTokens=__TOKENS__,opts=__ptSuite.options(),money=x=>__ptMoney.formatCurrency(x,'USD',opts.rates||{});
+   const n=(short,exact,zh)=>opts.tokenUnit==='exact'?exact:opts.tokenUnit==='zh'?zh:short;
+   const unit=useTokens?n('300K','300000','30万'):money(.36),full=useTokens?n('6M','6000000','600万'):money(7.2);
+   const section=a('pt-quota-weekly-history'),plot=a('pt-unit-plot'),evidence=weekly('observation'),change=weekly('comparison');
+   if(!plot||!evidence||section?.dataset.state!=='ready'||opts.currency!=='USD'||
+      weekly(useTokens?'tokens':'costUsd')?.getAttribute('aria-pressed')!=='true'||
+      change?.dataset.direction!=='unknown'||change.dataset.confidence!=='low'||!plain(change).includes('不参与环比')||plain(change).includes('%')||
+      weekly('selected')?.dataset.reset!==String(reset)||plain(weekly('selected')?.querySelector('strong'))!=='1×Plus='+unit||
+      plain(weekly('previous')?.querySelector('strong'))!==unit||!plain(weekly('legend')).includes('不连线'))return false;
+   const children=k=>Array.from(plot.querySelectorAll('[data-testid=pt-unit-'+k+']'));
+   const points=children('point'),paths=children('path'),dot=points[3],hit=children('hit')[3];
+   if(points.length!==5||paths.length!==1||!hit||hit.dataset.key!==String(reset)||hit.dataset.valid!=='true'||
+      hit.dataset.sample!=='short_window'||hit.getAttribute('aria-pressed')!=='true'||hit.getBoundingClientRect().width<=0||
+      dot.dataset.key!==hit.dataset.key||dot.dataset.sample!=='short_window'||!dot.matches('.is-short-sample.is-selected')||
+      dot.getBoundingClientRect().width<=0||!points.every((p,i)=>p.dataset.key===String(reset+(i-3)*604800000)))return false;
+   // The three healthy weeks form a real line. Neither adjacent edge may
+   // touch the low estimate, and a line bridging straight over it also fails.
+   const vertices=Array.from(paths[0].getAttribute('d').matchAll(/[ML](-?[\d.]+)\s+(-?[\d.]+)/g));
+   if(paths[0].getTotalLength()<=0||vertices.length!==3||!vertices.every((v,i)=>
+      Math.abs(+v[1]-points[i].cx.baseVal.value)<.02&&Math.abs(+v[2]-points[i].cy.baseVal.value)<.02)||
+      dot.cy.baseVal.value<=Math.max(points[2].cy.baseVal.value,points[4].cy.baseVal.value))return false;
+   const ink=getComputedStyle(dot),outline=getComputedStyle(points[0]),badge=evidence.querySelector('.pt-weekly-confidence[data-level=low]');
+   if(!badge||ink.fill!==outline.fill||ink.fill===ink.stroke||ink.stroke!==getComputedStyle(badge).color||parseFloat(ink.strokeWidth)<=2)return false;
+   const clock=ms=>{const d=new Date(ms);return [d.getHours(),d.getMinutes(),d.getSeconds()].map(x=>String(x).padStart(2,'0')).join(':')};
+   const first=reset-604800000+18000000,time=plain(weekly('observed-time')),raw=plain(weekly('measured'));
+   const pricing=plain(weekly('pricing')),math=plain(weekly('projection'));
+   return evidence.dataset.sample==='short_window'&&evidence.dataset.confidence==='low'&&evidence.getBoundingClientRect().height>0&&
+    plain(evidence).includes('短时样本')&&time.includes(clock(first))&&time.includes(clock(first+750000))&&time.includes('12.5分钟')&&
+    raw.includes('4次请求')&&raw.includes('12个百分点')&&raw.includes('720000Token')&&raw.includes('API参考费$0.864')&&
+    pricing.includes('已配对扣量的计价覆盖率100%')&&pricing.includes('不代表整周覆盖')&&
+    math.includes((useTokens?'720000Token':'$0.864')+'×100÷12≈'+full)&&math.includes('1×Plus'+full+'÷20≈'+unit);
+  })()";
+  await Wait(check.Replace("__RESET__",replay.Reset(1).ToString()).Replace("__TOKENS__",tokens?"true":"false"),
+   "selectable hollow short sample, isolated paths, evidence and Plus formula "+(tokens?"Token":"USD"));
+ }
+ static async Task WeeklyEstimateQuality(QuotaReplay replay){
+  replay.HistoryReply(await replay.BeginHistory('e'),'e',"quality");
+  await Wait("a('pt-quota-weekly-history')?.dataset.state==='ready'&&!!a('pt-unit-plot')?.querySelector('.is-short-sample')","quality replay loaded");
+  await SelectedWeek(replay,0);
+  await Js("a('pt-quota-weekly-history').scrollIntoView({block:'start',behavior:'instant'})");
+  const string tip=@"(()=>{
+   const t=a('pt-unit-tooltip'),delta=t?.querySelector('.pt-unit-tip-delta');
+   return t?.getBoundingClientRect().width>0&&delta?.dataset.trend==='unknown'&&
+    delta.textContent.includes('__REASON__')&&delta.textContent.includes('不参与环比')&&!delta.textContent.includes('%')&&
+    t.querySelector('.pt-unit-tip-value')?.textContent===__ptMoney.formatCurrency(__AMOUNT__,'USD',__ptSuite.options().rates||{});
+  })()";
+  await ChartAction(replay,1,"pointerover");
+  await Wait(tip.Replace("__REASON__","短时样本").Replace("__AMOUNT__","0.36"),"short observation tooltip keeps the low dollar estimate");
+  await ChartAction(replay,1,"click");
+  await SelectedWeek(replay,1);
+  await ChartAction(replay,1,"pointerout");
+  await ChartAction(replay,0,"pointerover");
+  await Wait(tip.Replace("__REASON__","上期样本有限").Replace("__AMOUNT__","1"),"the next cycle cannot compare against a short prior sample");
+  await ChartAction(replay,0,"pointerout");
+  await Wait("!a('pt-unit-tooltip')","short observation evidence unobstructed");
+  await QualitySelection(replay,false);
+  await Shot("weekly-estimate-quality");
+  await Js("a('pt-weekly-tokens').click()");
+  await QualitySelection(replay,true);
+  await Js("a('pt-weekly-costUsd').click()");
+  await QualitySelection(replay,false);
+  Log("PASS short weekly sample: selectable estimate, adjacent lines and comparisons suppressed, matched coverage and per-Plus USD/Token evidence");
+ }
+ static async Task AnchoredView(QuotaReplay replay,bool week=true,bool tokens=false,bool compact=false,bool manual=false){
+  const string check=@"(()=>{
+   const w=k=>a('pt-weekly-'+k),words=n=>(n?.textContent||'').replace(/[\s,]/g,''),h=a('pt-quota-weekly-history');
+   const week=__WEEK__,tokens=__TOKENS__,manual=__MANUAL__,head=__HEAD__,span=604800000;
+   const plot=a('pt-unit-plot'),raw=w('raw-0'),quota=a('pt-quota-weekly-0'),change=w('comparison');
+   if(!plot||!raw||!quota||!change||h?.dataset.state!=='ready'||h.dataset.basis!==(week?'weekly':'reset')||
+      w('basis-week')?.getAttribute('aria-pressed')!==String(week)||w('basis-reset')?.getAttribute('aria-pressed')!==String(!week)||
+      w(tokens?'tokens':'costUsd')?.getAttribute('aria-pressed')!=='true'||(__NARROW__?innerWidth>600:innerWidth<1000))return false;
+   // Native availability comes from the top card. Even a changed conversion
+   // factor must not replace its measured percentage with a weekly estimate.
+   const d=new Date(head),two=n=>String(n).padStart(2,'0');
+   const when=two(d.getMonth()+1)+'/'+two(d.getDate())+two(d.getHours())+':'+two(d.getMinutes());
+   if(!words(raw).includes('周限额·7天')||!words(raw).includes('已用37.5%')||
+      !words(quota.querySelector('.pt-local-quota-value')).includes('剩余62.5%')||
+      quota.querySelector('[role=meter]')?.getAttribute('aria-valuenow')!=='62.5'||!words(quota).includes('重置'+when))return false;
+   const opts=__ptSuite.options(),usd=n=>__ptMoney.formatCurrency(n,'USD',opts.rates||{}),unit=(m,cn)=>opts.tokenUnit==='exact'?String(m*1e6):opts.tokenUnit==='zh'?cn+'万':m+'M';
+   const cur=tokens?unit(1.92,192):usd(manual?1.25:1);
+   const prev=tokens?(week?unit(1.6,160):unit(1.8,180)):usd(week?(manual?1.04:1.25):1.4);
+   const value=k=>words(w(k)?.querySelector('strong'));
+   const changePct=Number(words(change).match(/([\d.]+)%/)?.[1]);
+   if(opts.currency!=='USD'||value('current')!==cur||value('previous')!==prev||
+      !words(w('current')).includes(week?'本周满额预测':'本期')||!words(w('previous')).includes(week?'上周满额预测':'上期')||
+      !words(change).includes(week?'相比上周':'本期较上期')||change.dataset.direction!==(tokens||manual?'increase':'decrease')||
+      changePct!==(week?(manual?20.2:20):(tokens?6.7:28.6)))return false;
+   const nodes=k=>Array.from(plot.querySelectorAll('[data-testid=pt-unit-'+k+']'));
+   const dots=nodes('point'),hits=nodes('hit'),lines=nodes('path'),weak=plot.querySelector('.pt-unit-dot.is-short-sample');
+   const axis=h.querySelector('.pt-unit-y-axis'),labels=Array.from(axis?.querySelectorAll('text')||[]);
+   if(!labels.length||!labels.every(t=>{const b=t.getBBox();return b.width>0&&b.x>=1&&b.x+b.width<=Math.min(axis.width.baseVal.value,axis.getBoundingClientRect().width)})||
+      h.scrollWidth>h.clientWidth+2||plot.getBoundingClientRect().width<180||hits.length!==dots.length)return false;
+   if(!week)return dots.length===9&&weak?.dataset.key==='__WEAK__'&&lines.length===2&&
+    !w('composition')&&w('observation')?.dataset.sample==='short_window'&&w('selected')?.dataset.reset==='__WEAK__'&&
+    value('selected')==='1×Plus='+(tokens?(opts.tokenUnit==='exact'?'300000':opts.tokenUnit==='zh'?'30万':'300K'):usd(.36));
+   if(change.dataset.confidence!=='low'||!words(w('confidence-note')).includes('仅部分区间计入')||
+      weak||dots.length!==7||lines.length!==1||!dots.every((el,i)=>el.dataset.key===String(head-(6-i)*span))||
+      !hits.every((el,i)=>el.dataset.key===dots[i].dataset.key&&el.dataset.valid==='true'))return false;
+   const vertices=Array.from(lines[0].getAttribute('d').matchAll(/[ML](-?[\d.]+)\s+(-?[\d.]+)/g));
+   return vertices.length===7&&vertices.every((v,i)=>Math.abs(+v[1]-dots[i].cx.baseVal.value)<.02&&Math.abs(+v[2]-dots[i].cy.baseVal.value)<.02)&&
+     hits[5].getAttribute('aria-label')?.includes(prev)&&hits[6].getAttribute('aria-label')?.includes(cur);
+  })()";
+  await Wait(check.Replace("__HEAD__",replay.Reset(0).ToString()).Replace("__WEAK__",replay.ShortReset.ToString())
+   .Replace("__WEEK__",week?"true":"false").Replace("__TOKENS__",tokens?"true":"false")
+   .Replace("__NARROW__",compact?"true":"false").Replace("__MANUAL__",manual?"true":"false"),
+   "native balance, weighted Plus forecast, curve and axis "+(week?"week ":"reset ")+(tokens?"tokens ":"USD ")+(compact?"narrow":manual?"custom factors":"wide"));
+ }
+ static async Task HistoryFactors(QuotaReplay replay,char key,bool anchored=false){
   string previous=replay.Reset(1).ToString();
   const string open="a('pt-weekly-settings').click()",apply="a('pt-weekly-apply').click()";
   string select="(()=>{const el=a('pt-weekly-period-select');Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype,'value').set.call(el,'"+previous+"');el.dispatchEvent(new Event('change',{bubbles:true}));return true})()";
@@ -1182,8 +1402,9 @@ class SuiteSpec {
   await SetValue("a('pt-weekly-period-factor')","25");
   await Wait("!a('pt-weekly-apply').disabled&&a('pt-weekly-factor-promax').value==='40'&&a('pt-weekly-period-factor').value==='25'","two independent factor fields");
   await Js(apply);
-  replay.HistoryReply(await replay.HistoryRequest(key,"manual"),key,"manual");
-  await HistoryValues(false,true);
+  replay.HistoryReply(await replay.HistoryRequest(key,"manual"),key,anchored?"anchored-manual":"manual");
+  if(anchored)await AnchoredView(replay,true,false,false,true);
+  else await HistoryValues(false,true);
   await Js(open);
   await Wait("a('pt-weekly-factor-promax')?.value==='40'","reopen the saved plan factor");
   await Js(select);
@@ -1191,8 +1412,99 @@ class SuiteSpec {
   await Js("a('pt-weekly-reset').click()");
   await Wait("a('pt-weekly-period-factor')?.value===''&&a('pt-weekly-factor-promax')?.value===''","clear both override fields locally");
   await Js(apply);
-  replay.HistoryReply(await replay.HistoryRequest(key,"reset"),key);
-  await HistoryValues(false);
+  replay.HistoryReply(await replay.HistoryRequest(key,"reset"),key,anchored?"anchored":"normal");
+  if(anchored)await AnchoredView(replay);
+  else await HistoryValues(false);
+ }
+ static async Task JoinedWeeks(QuotaReplay replay,CoreWebView2Controller controller,object original,object compact){
+  var wide=original.GetType().GetMethod("Copy",flags).Invoke(original,null);
+  Set(wide,"h",1196);Set(wide,"ch",1196);
+  const string metric="a('pt-weekly-tokens').click()",price="a('pt-weekly-costUsd').click()";
+  const string byWeek="a('pt-weekly-basis-week').click()",byReset="a('pt-weekly-basis-reset').click()";
+  const string top="a('pt-quota-dashboard').scrollIntoView({block:'start',behavior:'instant'})";
+  const string clear=@"(()=>{
+   const q=a('pt-quota-weekly-0'),p=a('pt-unit-plot'),axis=a('pt-quota-weekly-history')?.querySelector('.pt-unit-y-axis');
+   const visible=e=>{const r=e?.getBoundingClientRect();return r?.width>0&&r.height>0&&r.top>=0&&r.bottom<=innerHeight&&r.left>=0&&r.right<=innerWidth+1};
+   return innerHeight>=1120&&!a('pt-unit-tooltip')&&[q,p,axis,a('pt-weekly-selected')].every(visible)&&
+    !/fixture-only|TEST-ACCOUNT-NOT-FOR-DISPLAY|[\w.-]+@[\w.-]+/.test(a('pt-quota-dashboard').innerText);
+  })()";
+  const string parts=@"(()=>{
+   const box=a('pt-weekly-composition'),rows=Array.from(box?.querySelectorAll('.pt-weekly-part')||[]);
+   const included=rows.filter(r=>r.dataset.included==='true'),out=rows.find(r=>r.dataset.included==='false');
+   const cost=n=>__ptMoney.formatCurrency(n,'USD',__ptSuite.options().rates||{});
+   return box?.open&&rows.length===3&&included.length===2&&out?.dataset.reset==='__SHORT__'&&
+    out.textContent.includes('短时样本')&&out.querySelector('.pt-weekly-inspect')?.getBoundingClientRect().width>0&&
+    included.some(r=>r.dataset.reset==='__FIRST__'&&r.textContent.includes(cost(.8)))&&
+    included.some(r=>r.dataset.reset==='__LAST__'&&r.textContent.includes(cost(1.4)));
+  })()";
+  const char id='6';
+  try{
+   controller.RasterizationScale=1.0;
+   ApplyHostSpot(wide);
+   string ticket=await replay.BeginHistory(id);
+   await Wait("a('pt-quota-weekly-history')?.dataset.state==='loading'&&!a('pt-unit-plot')&&a('pt-weekly-raw-0')?.textContent.includes('37.5%')",
+    "new scope shows the actual native balance before history");
+   replay.HistoryReply(ticket,id,"anchored");
+   await AnchoredView(replay);
+   await SelectedWeek(replay,0);
+   await NoShortQuota("anchored weekly balance");
+   await Js(top);
+   await Wait(clear,"native card, axes and anchored plot completely visible");
+   await Shot("weekly-anchored-overview");
+
+   await ChartAction(replay,1,"click");
+   await SelectedWeek(replay,1);
+   await Js(metric);
+   controller.RasterizationScale=1.2;
+   ApplyHostSpot(compact);
+   await AnchoredView(replay,true,true,true);
+   await SelectedWeek(replay,1);
+   await Js("a('pt-weekly-refresh').click()");
+   string retry=await replay.HistoryRequest(id,null,true);
+   await Wait("a('pt-quota-weekly-history')?.dataset.state==='loading'&&a('pt-weekly-refresh')?.disabled&&!!a('pt-unit-plot')","same scope keeps the weekly plot while refreshing");
+   replay.HistoryReply(retry,id,"anchored");
+   await AnchoredView(replay,true,true,true);
+   await SelectedWeek(replay,1);
+
+   controller.RasterizationScale=1.0;
+   ApplyHostSpot(wide);
+   await Js(price);
+   await AnchoredView(replay);
+   await SelectedWeek(replay,1);
+   await Js("a('pt-weekly-composition').querySelector('summary').click()");
+   await Wait(parts.Replace("__SHORT__",replay.ShortReset.ToString()).Replace("__FIRST__",(replay.ShortReset-86400000L).ToString()).Replace("__LAST__",replay.Reset(1).ToString()),
+    "two priced resets weighted once, short observation retained but excluded");
+   await Js("a('pt-quota-weekly-history').scrollIntoView({block:'start',behavior:'instant'})");
+   await Wait("a('pt-unit-plot').getBoundingClientRect().top>0&&a('pt-weekly-composition').getBoundingClientRect().bottom<innerHeight-24","plot and complete three-part evidence in view");
+   await Shot("weekly-anchored-breakdown");
+   await Js("a('pt-weekly-composition').querySelector('.pt-weekly-part[data-included=false] .pt-weekly-inspect').click()");
+   await AnchoredView(replay,false);
+   await Wait("a('pt-weekly-observation')?.textContent.includes('12.5 分钟')&&a('pt-weekly-projection')?.textContent.includes('$0.864')","short cycle original timing and amount");
+   await Wait("a('pt-weekly-official')?.textContent.replace(/\\s+/g,'').includes('已用17.5%→29.5%')","drilled-in short cycle has its own reported balance readings");
+   await Js(top);
+   await Wait(clear+"&&a('pt-weekly-projection').getBoundingClientRect().bottom<=innerHeight","original cycle plot and explanation completely visible");
+   await Shot("weekly-reset-short-sample");
+   await Js(metric);
+   await AnchoredView(replay,false,true);
+   await Js(byWeek);
+   await AnchoredView(replay,true,true);
+   await SelectedWeek(replay,1);
+   await Js(byReset);
+   await AnchoredView(replay,false,true);
+   await ChartAction(replay,0,"click");
+   await SelectedWeek(replay,0);
+   await Js(byWeek);
+   await SelectedWeek(replay,1);
+   await ChartAction(replay,0,"click");
+   await Js(price);
+   await AnchoredView(replay);
+   await SelectedWeek(replay,0);
+   await HistoryFactors(replay,id,true);
+   replay.Drained();
+  }finally{
+   ApplyHostSpot(original);controller.RasterizationScale=1.2;
+  }
+  Log("PASS seven-day grouping: live quota separate from matched usage, weighted Plus USD/Token, drill into excluded short cycle, preserved selection, refresh and plan factors");
  }
  static async Task WeeklyHistory(){
   var controller=(CoreWebView2Controller)Get(panel,"controller");
@@ -1257,6 +1569,8 @@ class SuiteSpec {
     await SelectedWeek(replay,0);
     await Js("a('pt-weekly-ledger').querySelector('summary').click()");
     await HistoryFactors(replay,'9');
+    await WeeklyEstimateQuality(replay);
+    await JoinedWeeks(replay,controller,original,compact);
 
     // Do not compare against an older week just because the prior one is missing.
     replay.HistoryReply(await replay.BeginHistory('a'),'a',"gap");

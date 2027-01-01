@@ -1565,8 +1565,12 @@ internal sealed class Sidebar:IDisposable {
  public bool IsOpen{get{return shown;}}
  public bool Reserved{get;private set;}
  public bool ProtectPopup{get;private set;}
+ void LeaveEntry(){
+  if(closeToButton){closeToButton=false;CommunityPage.CancelShell();}
+ }
  public void Close(){CloseCore(true);}
  void CloseCore(bool navigating){
+  LeaveEntry();
   navigationTimer.Stop();mask.Reset();candidateKey=null;candidateFrame=null;suspended=false;
   overAccount=false;accountFrame=null;pendingPress=null;lastMaskBounds=null;
   if(community!=null){var active=community;community=null;if(navigating)active.CloseForNavigation();else active.Dispose();}
@@ -1576,6 +1580,7 @@ internal sealed class Sidebar:IDisposable {
   if(pipe!=null){pipe.Dispose();pipe=null;}
  }
  public void Hide(){
+  LeaveEntry();
   if(activityHost!=null)activityHost.Hide();
   if(button!=null)button.Hide();
   drawBtn=true;
@@ -1704,14 +1709,18 @@ internal sealed class Sidebar:IDisposable {
   if(preferencesVersion!=PanelPrefs.Version){preferencesVersion=PanelPrefs.Version;drawBtn=drawPage=true;}
   bool over=focus&&xx>=b.x&&xx<b.x+b.w&&yy>=b.y&&yy<b.y+b.h;
   bool near=entry&&PanelPrefs.Live.enabled&&PanelPrefs.Live.preload&&focus&&!shown&&!ProtectPopup&&xx>=b.x-35*b.scale&&xx<b.x+b.w+35*b.scale&&yy>=b.y-10*b.scale&&yy<b.y+b.h+42*b.scale;
-  if(near&&!closeToButton)CommunityPage.Warm();
-  closeToButton=near;
+  if(near)near=Sys.OnHost(host,pt.X,pt.Y);
+  if(!near)LeaveEntry();
   if(over!=hot){hot=over;drawBtn=true;}
   if(!entry){button.Hide();drawBtn=true;}
   else if(drawBtn||!Sys.IsWindowVisible(button.Handle)||
           newFrame&&focus&&!ProtectPopup&&!current.nativePopup&&button.NeedsRestore(b)){
-   using(var bmp=Dash.Button(b,shown,hot))if(!button.Display(b,bmp)){button.Hide();if(activityHost!=null)activityHost.Hide();return false;}
+   using(var bmp=Dash.Button(b,shown,hot))if(!button.Display(b,bmp)){LeaveEntry();button.Hide();if(activityHost!=null)activityHost.Hide();return false;}
    drawBtn=false;
+  }
+  if(near&&!closeToButton){
+   closeToButton=true;
+   CommunityPage.WarmShell(host,body,false);
   }
   TickActivity(current,focus);
   if(!shown)return false;

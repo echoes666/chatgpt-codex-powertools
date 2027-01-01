@@ -9,6 +9,8 @@ import {runInNewContext} from 'node:vm';
 const pkg=resolve(process.argv[2]);
 const home=fs.mkdtempSync(join(process.cwd(),'quota-synthetic-'));
 process.env.CODEX_HOME=home;
+process.env.PT_LOCAL_DATA=join(home,'isolated-workspace');
+process.env.PT_ISOLATED='1';
 delete process.env.CODEX_THREAD_ID;
 const {quotaOverview}=await import(pathToFileURL(join(pkg,'quota-page.mjs')));
 const {weeklyHistory,compareWeeklyHistory}=await import(pathToFileURL(join(pkg,'indicators.mjs')));
@@ -45,7 +47,7 @@ function quotaUi(lang='zh-CN',tokenUnit='exact'){
  // Mount the original chart with the actual props built by the history card.
  // The mock supplies only initial hook state. No browser or layout is required.
  return runInNewContext('(()=>{'+library.slice(plotStart,chartEnd+2)+'\n'+source.slice(lo,hi)+
-  ';return {quotaWeeklyPace,quotaSparkline,quotaSeries,QuotaBurnCard,QuotaPeriod,quotaWithEstimates,needsQuotaDetails,WeeklyHistoryContent,QuotaUnitChart}})()',{
+  ';return {quotaWeeklyPace,quotaSparkline,quotaSeries,QuotaBurnCard,QuotaPeriod,quotaWithEstimates,needsQuotaDetails,WeeklyHistoryContent,QuotaUnitChart,quotaUnitPlot}})()',{
   text:(zh,en)=>lang==='en'?en:zh,t:s=>s,language:()=>lang,ico:()=>null,rt:{icons:{}},
   R:{Fragment:'fragment',useRef:()=>({current:null}),useMemo:f=>f(),useId:()=>'test-axis',useLayoutEffect:()=>{},useState:v=>[v,()=>{}]},
   settings:{tokenUnit},extra:{},__ptMoney:money,
@@ -336,6 +338,218 @@ function checkBreakdown(cases){
  const multi=inspect(cases.full,{attributable:false});
  assert.equal(multi.state,'unattributed');assert.doesNotMatch(multi.tokens+multi.usd,/\d/);
 }
+function limitedWeeklySamples(){
+ // Three artificial cycles with the same low projected middle value.
+ // Change only observation timing or the unobserved portion of consumption.
+ const end=Date.UTC(2027,3,10,6),minute=60000;
+ const spread=[0,60,120,180,240,300,360,420];
+ const cycle=(reset,times,low=false,hoursLeft=96,initial=88)=>{
+  const first=reset-hoursLeft*60*minute,spent=[0,1,3,5,7,9,11,12];
+  const samples=times.map((m,i)=>({at:first+m*minute,reset,remaining:initial-spent[i],plan:'Plus'}));
+  const usage=samples.slice(1).map((s,i)=>{
+   const amount=(spent[i+1]-spent[i])*(low?50:250);
+   return {at:s.at,total:amount,costUsd:amount/2000,model:'demo-model',eventId:reset+'-'+i};
+  });
+  return {samples,usage};
+ };
+ const all=(node,id)=>[...(node?.props?.['data-testid']===id?[node]:[]),...(node?.children||[]).flatMap(c=>all(c,id))];
+ for(const [times,limited,hoursLeft,initial] of [
+  [[0,2,4,6,8,10,12,16],'short_window'],
+  [[0,200,201,202,203,204,205,420],'concentrated'],
+  [spread,'late_sample',30,21],
+  [[0,2,4,6,8,10,12,16],'short_window',30,21],
+  [[0,200,201,202,203,204,205,420],'concentrated',30,21],
+  // All three boundaries are strict: half elapsed, one quarter observed,
+  // and one fifth of the greatest recorded use actually paired.
+  [spread,null,84,21],
+  [spread.map(m=>m*6),null,59,21],
+  [spread,null,30,52],
+  [spread,'late_sample',30,51.999999],
+  [spread,null]
+ ]){
+  const cycles=[cycle(end-2*week,spread),cycle(end-week,times,true,hoursLeft,initial),cycle(end,spread)];
+  const history=weeklyHistory({now:end-day,plan:'Plus',currentReset:end,
+   samples:cycles.flatMap(c=>c.samples),usage:cycles.flatMap(c=>c.usage)});
+  const middle=history.previous;
+  assert.equal(middle.observedSpanMs,times.at(-1)*minute);
+  closeTo(middle.peakUsedPct,100-(initial??88)+12);
+  assert.equal(middle.flags.includes('late_sample'),limited==='late_sample');
+  assert.equal(middle.spentPct,12);assert.equal(middle.usedTokens,600);
+  assert.equal(middle.fullTokens,5000);closeTo(middle.fullCostUsd,2.5);closeTo(middle.plusCostUsd,2.5);
+  const card=ui.WeeklyHistoryContent({history,selectedKey:middle.key,metric:'costUsd',basis:'reset'});
+  const summary=lookup(card,'pt-weekly-comparison'),info=lookup(card,'pt-weekly-observation');
+  const chart=card.children.find(n=>n?.tag===ui.QuotaUnitChart);
+  const graph=chart.tag(chart.props),plot=ui.quotaUnitPlot(chart.props.points,480,'zh-CN',chart.props.formatValue,false);
+  const marker=all(graph,'pt-unit-point').find(p=>p.props['data-key']===middle.key);
+  assert.ok(marker,'the numeric observation must stay visible');
+  assert.equal(plot.rows[1].value,2.5);assert.equal(plot.rows[1].valid,true);
+  if(limited){
+   assert.ok(middle.flags.includes(limited));assert.equal(middle.confidence,'low');
+   for(const metric of ['costUsd','tokens']){
+    const diff=history.comparisons[metric];
+    assert.equal(diff.direction,'unknown');assert.equal(diff.changePct,null);assert.equal(diff.reason,limited);
+   }
+   assert.equal(summary.props['data-direction'],'unknown');
+   assert.equal(summary.props['data-confidence'],'low');
+   assert.match(visibleText(summary),limited==='short_window'?/短时样本.*不参与环比/:
+    limited==='concentrated'?/样本集中.*不参与环比/:/缺少周期前段读数.*不参与环比/);
+   assert.doesNotMatch(visibleText(summary),/多了|少了|基本不变|[+−]\d/);
+   assert.equal(info.props['data-sample'],limited);
+   assert.equal(info.props['data-confidence'],'low');
+   assert.ok(lookup(card,'pt-weekly-observed-time'));assert.ok(lookup(card,'pt-weekly-measured'));
+   assert.match(visibleText(lookup(card,'pt-weekly-projection')),/\$2\.50/);
+   assert.equal(marker.props['data-sample'],limited);assert.match(marker.props.className,/is-short-sample/);
+   assert.equal(marker.props.fill,'var(--card)','selected short sample is hollow');
+   assert.match(all(graph,'pt-unit-hit').find(p=>p.props['data-key']===middle.key).props['aria-label'],/不参与环比/);
+   assert.equal(plot.rows[1].continuous,false);assert.equal(plot.rows[2].continuous,false);
+   assert.equal(all(graph,'pt-unit-path').length,0,'neither neighbor connects across the flagged observation');
+  }else{
+   assert.equal(history.comparison.direction,'increase');closeTo(history.comparison.changePct,400);
+   assert.equal(summary.props['data-direction'],'increase');assert.match(visibleText(summary),/多了 400\.0%/);
+   assert.doesNotMatch(marker.props.className,/is-short-sample/);
+   assert.equal(plot.rows[1].continuous,true);assert.equal(plot.rows[2].continuous,true);
+   assert.equal(all(graph,'pt-unit-path').length,1,'same low value with sufficient coverage stays connected');
+  }
+ }
+ const fresh=cycle(end,[0,2,4,6,8,10,12,14],true,167.5,21);
+ const firstHour=weeklyHistory({now:end-week+59*minute,currentReset:end,plan:'Plus',...fresh});
+ assert.equal(firstHour.current.fullTokens,5000);
+ assert.ok(!firstHour.current.flags.some(flag=>['short_window','concentrated','late_sample'].includes(flag)),
+  'a newly opened cycle cannot be marked as late before the first hour has elapsed');
+ const thin=cycle(end,spread,true,30,21);
+ const noEstimate=weeklyHistory({now:end-day,currentReset:end,plan:'Plus',...thin,usage:thin.usage.slice(0,2)});
+ assert.equal(noEstimate.current.fullTokens,null);
+ assert.ok(noEstimate.current.flags.includes('insufficient_samples')&&!noEstimate.current.flags.includes('late_sample'));
+ console.log('Late samples retain raw estimates, skip weekly totals, break the chart line and respect all three strict thresholds.');
+ console.log('Sparse and concentrated observations retained as hollow points without comparisons; distributed control remains eligible.');
+}
+async function requestLifecycle(){
+ const {invokeHost}=await import(pathToFileURL(join(pkg,'workspace.mjs')));
+ const ask=body=>invokeHost({op:'quotaOverview',body:JSON.stringify(body)});
+ const rows=[use(now-3000,'pending-a'),use(now-2000,'pending-b'),use(now-1000,'pending-c')];
+ const snapshot=used=>quota(now,{plan_type:'pro_max',secondary:bucket(10080,reset,used)});
+ write(file,[...rows,snapshot(20)]);
+ const quick=await ask({}),ticket=quick.snapshotId;
+ assert.match(ticket,/^[a-f0-9]{24}$/);
+ const detail={snapshotId:ticket,enrich:true};
+ const history={snapshotId:ticket,history:true,historyScopeId:quick.historyScopeId};
+ for(const request of [detail,history]){
+  const pre=new AbortController();pre.abort();
+  assert.deepEqual(await quotaOverview({...request,signal:pre.signal}),empty);
+  const controller=new AbortController();
+  const inFlight=quotaOverview({...request,signal:controller.signal});
+  controller.abort();
+  assert.deepEqual(await inFlight,empty,'cancelled reads must never publish usage, a history or partial totals');
+ }
+ const original=await ask(detail);
+ assert.equal(original.groups[0].weekly.tokens,3300);
+ closeTo(original.groups[0].weekly.costUsd,.00615);
+ for(const requestId of ['q-0','q-01','q-1234567890123456',false,'',null]){
+  await assert.rejects(ask({...detail,requestId}),/INVALID_DATA/);
+ }
+ await assert.rejects(ask({enrich:true,requestId:'q-1'}),/INVALID_DATA/);
+ await assert.rejects(ask({...detail,requestId:'q-1',cancel:true,items:[]}),/INVALID_DATA/);
+ const a={...detail,requestId:'q-1'},b={...detail,requestId:'q-2'};
+ // No sleep or timing race: request dispatch registers the job, then yields
+ // while reading the observations. Cancel only that operation, not its peers.
+ const stopped=assert.rejects(ask(a),/CANCELLED/);
+ assert.equal((await ask({...b,cancel:true})).cancelled,false);
+ assert.equal((await ask({...a,cancel:true})).cancelled,true);
+ const next=ask(b);
+ assert.equal((await ask({...a,cancel:true})).cancelled,false,'late cancellation must not abort a reopened view');
+ const info=invokeHost({op:'info'});
+ const refreshed=ask({});
+ await stopped;
+ assert.equal((await info).platform,process.platform);
+ assert.equal((await refreshed).snapshotId,ticket);
+ assert.deepEqual(await next,original,'re-entered view must produce the same aggregate as the uncancelled path');
+ assert.equal((await ask({...b,cancel:true})).cancelled,false);
+ const h={...history,requestId:'q-3',refresh:true};
+ const historyStop=assert.rejects(ask(h),/CANCELLED/);
+ const independentFees=ask({...detail,requestId:'q-4'});
+ assert.equal((await ask({...history,requestId:h.requestId,cancel:true})).cancelled,true);
+ await historyStop;
+ assert.deepEqual(await independentFees,original,'cancelling history must leave cost enrichment intact');
+ const resumed=await ask({...history,requestId:'q-5'});
+ assert.ok(resumed.weeklyHistory?.current);
+ write(file,[...rows,snapshot(25)]);
+ const obsolete=await ask({...detail,requestId:'q-6'});
+ assert.notEqual(obsolete.snapshotId,ticket);
+ noLedger(obsolete.groups[0].weekly);
+ const valid={...detail,snapshotId:obsolete.snapshotId,requestId:'q-7'};
+ const current=ask(valid);
+ assert.equal((await ask({...valid,snapshotId:ticket,cancel:true})).cancelled,false,'wrong ticket cannot cancel current operation');
+ assert.equal((await current).groups[0].weekly.estimateTokens,13200);
+ // Exercise the exact boundary, without a wall-clock wait for a weekly reset.
+ const clock=Date.now;
+ let instant=reset-1;
+ try{
+  Date.now=()=>instant;
+  const last=await quotaOverview();assert.equal(last.groups[0].weekly.remaining,75);
+  const pending=quotaOverview({enrich:true,snapshotId:last.snapshotId});
+  instant=reset;
+  const result=await pending;
+  assert.equal(result.groups[0].weekly,null,'a reply crossing the reset instant must drop the expired balance');
+  assert.equal((await quotaOverview()).groups[0].weekly,null);
+ }finally{Date.now=clock}
+ write(file,[...rows,snapshot(20)]);
+ assert.deepEqual(await ask({...detail,requestId:'q-8'}),original,'valid re-entry after cancellation and expiry');
+ console.log('Quota cancellation, independent operations, same-ticket re-entry, fresh snapshots and exact reset boundary passed.');
+}
+async function dormantOverride(){
+ // All writes go to this invocation's synthetic CODEX_HOME/isolated-workspace.
+ // The old plan's reset remains known but its conflicting histories no longer
+ // give permission to change, copy or reactivate its saved override.
+ const {invokeHost}=await import(pathToFileURL(join(pkg,'workspace.mjs')));
+ const send=p=>invokeHost({op:'quotaOverview',body:JSON.stringify(p)});
+ const hour=3600000,previous=now-29*hour,current=previous+week;
+ const data=(plan,end,first,id)=>Array.from({length:4},(_,i)=>{
+  const time=first+i*hour;
+  const sample=quota(time,{plan_type:plan,primary:bucket(10080,end,7+4*i)});
+  return i?[use(time-5000,id+'-'+i),sample]:[sample];
+ }).flat();
+ const past=data('pro',previous,previous-11*hour,'old');
+ const recent=data('pro_max',current,previous+9*hour,'new');
+ const put=lines=>write(file,lines.sort((a,b)=>JSON.parse(a).timestamp.localeCompare(JSON.parse(b).timestamp)));
+ const stamp=db.prepare("UPDATE threads SET created_at_ms=? WHERE id='aa'");
+ stamp.run(previous-15*hour);put([...past,...recent]);
+ const quick=await send({});
+ const base={history:true,snapshotId:quick.snapshotId,historyScopeId:quick.historyScopeId};
+ const read=()=>send({...base,refresh:true}),save=values=>send({...base,save:values});
+ const weekRule={plan:'Pro',reset:previous,multiplier:13.5};
+ const initial={plans:{},weeks:[weekRule]};
+ const adjusted={plans:{'Pro Max':27},weeks:[weekRule]};
+ const none={plans:{},weeks:[]};
+ try{
+  assert.equal((await read()).weeklyHistory.previous.reset,previous);
+  const applied=await save(initial);
+  assert.deepEqual(applied.historySettings,initial);
+  assert.equal(applied.weeklyHistory.previous.multiplier,13.5);
+  put([...past,quota(previous-9*hour-500,{plan_type:'prolite',primary:bucket(10080,previous,14)}),...recent]);
+  const refresh=await read();
+  assert.deepEqual(refresh.historySettings,initial);
+  const kept=await save(adjusted);
+  assert.deepEqual(kept.historySettings,adjusted);
+  assert.equal(kept.weeklyHistory.current.multiplier,27);
+  for(const result of [refresh,kept]){
+   const h=result.weeklyHistory;
+   assert.ok(h.previous.flags.includes('mixed_plans'));
+   assert.notEqual(h.previous.multiplierSource,'manual');assert.equal(h.previous.plusCostUsd,null);
+   const pieces=h.weekly.periods.flatMap(w=>w.parts).filter(p=>p.reset===previous);
+   assert.ok(pieces.length>0);
+   for(const p of pieces){
+    assert.notEqual(p.multiplierSource,'manual');assert.equal(p.excludedReason,'mixed_plans');
+   }
+  }
+  for(const patch of [{multiplier:44},{plan:'Pro Lite'},{reset:previous+3600000}]){
+   await assert.rejects(save({...adjusted,weeks:[{...weekRule,...patch}]}),/INVALID_DATA/);
+   assert.deepEqual((await read()).historySettings,adjusted);
+  }
+  assert.deepEqual((await save(none)).historySettings,none);
+  await assert.rejects(save(initial),/INVALID_DATA/);
+  assert.deepEqual((await read()).historySettings,none);
+ }finally{stamp.run(start-10000)}
+}
 async function historicalRead(){
  // Actual DB + plain and compressed synthetic rollouts. Only this explicitly
  // requested path may read expired observation windows.
@@ -369,6 +583,101 @@ async function historicalRead(){
  closeTo(h.current.fullCostUsd,.03075);closeTo(h.previous.fullCostUsd,.015375);
  assert.equal(h.comparison.direction,'increase');closeTo(h.comparison.changePct,100);
  assert.doesNotMatch(JSON.stringify(h),/PRIVATE|SENSITIVE|rollout|thread_id|account_id|user_id|response_id|\.jsonl|\.sqlite/);
+ assert.equal(h.headStatus,'aligned');assert.equal(h.observedThrough,now);
+ assert.equal(h.historyEnd-h.historyStart,10*week);
+ // A later same-cycle observation can live beyond the fast pass. It may
+ // extend the measured interval, but must not rewrite the quick card.
+ const later=now+5000;
+ const extra=(id,point)=>[
+  record(now+1000,'after-1',id),record(now+2000,'after-2',id),record(now+3000,'after-3',id),point
+ ];
+ const update=db.prepare('UPDATE threads SET source=?,created_at_ms=?,updated_at_ms=? WHERE id=?');
+ const remove=db.prepare('DELETE FROM threads WHERE id=?');
+ async function expanded(){
+  const head=await quotaOverview();
+  assert.equal(head.asOf,now);assert.equal(head.snapshotId,quick.snapshotId);
+  const result=await readHistory(head.snapshotId);
+  assert.equal(result.snapshotId,head.snapshotId);assert.equal(result.asOf,now);
+  assert.equal(result.groups[0].weekly.remaining,70);
+  return result.weeklyHistory;
+ }
+ for(const [position,mode] of ['child','compressed','long-tail','outside-24'].entries()){
+  const id='e'+position,source=add(id);
+  const events=extra(id,mark(later,reset,50,id));
+  if(mode==='child'){
+   // An old index can contain Unix seconds in columns labelled milliseconds.
+   update.run('subagent',Math.floor(now/1000),Math.floor(later/1000),id);
+  }else update.run('appServer',now,later,id);
+  if(mode==='compressed')fs.writeFileSync(source+'.zst',zstdCompressSync(Buffer.from(events.join('\n')+'\n')));
+  else{
+   if(mode==='long-tail')events.push(JSON.stringify({type:'event_msg',timestamp:new Date(later+1).toISOString(),
+    payload:{type:'message',text:'z'.repeat(530000)}}));
+   write(source,events);
+  }
+  const fillers=[];
+  if(mode==='outside-24'){
+   update.run('appServer',start-10000,later+1,'aa');
+   for(let n=0;n<23;n++){
+    const filler='fb'+n,path=add(filler);fillers.push(filler);
+    update.run('appServer',now,later+2+n,filler);
+    write(path,[JSON.stringify({type:'event_msg',timestamp:new Date(now).toISOString(),payload:{type:'task_complete'}})]);
+   }
+  }
+  try{
+   const extraHistory=await expanded();
+   assert.equal(extraHistory.headStatus,'newer_same_cycle',mode);
+   assert.equal(extraHistory.observedThrough,later,mode);
+   assert.equal(extraHistory.current.usedTokens,6600,mode);
+   assert.equal(extraHistory.current.spentPct,40,mode);
+   closeTo(extraHistory.current.fullCostUsd,.03075);
+   assert.equal(extraHistory.current.fullTokens,16500,mode);
+  }finally{
+   remove.run(id);for(const filler of fillers)remove.run(filler);
+   update.run('appServer',start-10000,now,'aa');
+  }
+ }
+ const id='e5',alternate=add(id);
+ update.run('subagent',now,later,id);
+ write(alternate,extra(id,mark(later,reset+59000,50,id)));
+ const near=await expanded();
+ assert.equal(near.headStatus,'newer_same_cycle');assert.equal(near.observedThrough,later);
+ assert.equal(near.current.usedTokens,6600);
+ for(const point of [mark(later,reset,50,id,'pro_max'),mark(later,reset+60000,50,id)]){
+  write(alternate,extra(id,point));
+  const conflict=await expanded();
+  assert.equal(conflict.headStatus,'conflict');assert.equal(conflict.observedThrough,now);
+  assert.equal(conflict.current.usedTokens,null,'do not attribute spend when observations disagree about the active plan or cycle');
+  for(const basis of [conflict,conflict.weekly]){
+   assert.equal(basis.current.fullTokens,null);assert.equal(basis.current.fullCostUsd,null);
+   assert.equal(basis.current.plusTokens,null);assert.equal(basis.current.plusCostUsd,null);
+   assert.equal(basis.comparison.direction,'unknown');assert.equal(basis.comparison.changePct,null);
+   assert.equal(basis.comparison.reason,'conflict');
+  }
+ }
+ write(alternate,[mark(now,reset,65,id)]);
+ const simultaneous=await expanded();
+ assert.equal(simultaneous.headStatus,'conflict');
+ for(const basis of [simultaneous,simultaneous.weekly]){
+  assert.equal(basis.comparison.direction,'unknown');assert.equal(basis.comparison.changePct,null);
+ }
+ write(alternate,extra(id,quota(later,{plan_type:'plus',primary:bucket(300,shortReset,80)},id)));
+ const notWeekly=await expanded();
+ assert.equal(notWeekly.observedThrough,now);assert.equal(notWeekly.current.usedTokens,3300);
+ remove.run(id);
+ // A replay is followed by an event without an owner, between two valid
+ // requests. The next explicit local owner restores attribution. The
+ // ambiguous drop must not depress the historical full-capacity estimate.
+ const replay=current();
+ const orphan=JSON.parse(use(start+55000,'ambiguous'));delete orphan.payload.thread_id;
+ replay.splice(2,0,record(start+50000,'other-owner','elsewhere'),JSON.stringify(orphan));
+ write(file,replay);
+ const replayTicket=(await quotaOverview()).snapshotId;
+ const local=await quotaOverview({enrich:true,snapshotId:replayTicket});
+ assert.equal(local.groups[0].weekly.tokens,3300);
+ const safe=(await readHistory(replayTicket)).weeklyHistory;
+ assert.equal(safe.current.usedTokens,1100);assert.equal(safe.current.spentPct,10);
+ assert.equal(safe.current.unmatchedSpentPct,10);assert.ok(safe.current.flags.includes('unmatched_usage'));
+ assert.equal(safe.current.fullTokens,null);assert.equal(safe.comparison.direction,'unknown');
  write(file,current('pro_max'));
  const max=await quotaOverview();assert.equal(max.groups[0].short,null);
  quickOnly(await readHistory(quick.snapshotId));
@@ -545,7 +854,9 @@ function comparisonCopy({equal,divergent,early,lower,higher,large}){
   [early,'costUsd','本期较上期基本不变（0.0%）（提前重置）','Steady vs. prior period (0.0%) (early reset)']
  ]){
   for(const [renderer,expected] of [[ui,zh],[english,en]]){
-   const card=renderer.WeeklyHistoryContent({history,metric});
+   // Keep the pre-aggregation contract for replies from older readers.
+   const {weekly,...raw}=history;
+   const card=renderer.WeeklyHistoryContent({history:raw,metric});
    assert.equal(visibleText(lookup(card,'pt-weekly-comparison')),expected);
   }
  }
@@ -553,7 +864,7 @@ function comparisonCopy({equal,divergent,early,lower,higher,large}){
   ['exact','100,000,000','200,000,000'],['zh','1亿','2亿'],['auto','100M','200M']
  ]){
   const renderer=quotaUi('zh-CN',unit);
-  const card=renderer.WeeklyHistoryContent({history:large,metric:'tokens'});
+  const card=renderer.WeeklyHistoryContent({history:large,metric:'tokens',basis:'reset'});
   const amount=id=>visibleText(lookup(card,id).children.find(n=>n?.tag==='strong'));
   assert.equal(amount('pt-weekly-previous'),oldAmount);
   assert.equal(amount('pt-weekly-current'),newAmount);
@@ -566,7 +877,7 @@ function comparisonCopy({equal,divergent,early,lower,higher,large}){
  }
 }
 function historicalCards({equal,divergent,oneWeek,early,missed,mixed,unknownPlan,insufficient}){
- const render=(history,options={})=>ui.WeeklyHistoryContent({history,settings:{plans:{},weeks:[]},...options});
+ const render=(history,options={})=>ui.WeeklyHistoryContent({history,basis:'reset',settings:{plans:{},weeks:[]},...options});
  const control=(v,key)=>lookup(v,'pt-weekly-'+key);
  const value=(v,key)=>visibleText(control(v,key).children.find(n=>n?.tag==='strong'));
  const state=(v,direction)=>{
@@ -602,6 +913,190 @@ function historicalCards({equal,divergent,oneWeek,early,missed,mixed,unknownPlan
   const card=render(unavailable);
   state(card,'unknown');assert.equal(value(card,'current'),'暂无估值');
  }
+}
+function anchoredWeeks(){
+ // The four native periods below include three early resets in ONE
+ // 10080-minute bin. All inputs are counts/prices, not computed estimates.
+ const hour=3600000,end=Date.UTC(2027,5,28),base=end-week,clock=end-6*hour;
+ const at=h=>base+h*hour;
+ function block(id,plan,expires,first,last,drops,tokens,cost,missing=-1){
+  const samples=[],usage=[];
+  let remaining=92;
+  for(let i=0;i<=drops.length;i++){
+   const time=Math.round(at(first)+(at(last)-at(first))*i/drops.length);
+   if(i){
+    remaining-=drops[i-1];
+    for(let n=0;n<2;n++)usage.push({at:time-n*1000,total:tokens,costUsd:i===missing?null:cost,model:'demo',eventId:id+'-'+i+'-'+n});
+   }
+   samples.push({at:time,reset:at(expires),plan,remaining,mins:10080});
+  }
+  return {samples,usage};
+ }
+ const baseline=block('previous','Plus',0,-64,-40,[5,5,5,5],25,.25);
+ const a=block('a','Pro Lite',62,8,20,[4,4,4],240,2.4);
+ const b=block('b','Pro',100,35,53,[2,2,2],600,1.2);
+ const c=block('c','Plus',144,72,90,[4,4,4],12,.3,3);
+ const d=block('d','Pro Max',168,126,150,[2,2,2,2,2],1000,10);
+ const build=parts=>weeklyHistory({now:clock,plan:'Pro Max',currentReset:end,
+  samples:parts.flatMap(p=>p.samples).reverse(),usage:parts.flatMap(p=>p.usage).reverse()});
+ const raw=build([baseline,a,b,c,d]),w=raw.weekly;
+ assert.equal(raw.periods.length,5);assert.equal(w.periods.length,2);
+ assert.equal(w.current.start,base);assert.equal(w.current.end,end);
+ assert.equal(w.previous.start,base-week);assert.equal(w.previous.end,base);
+ assert.equal(w.current.parts.length,4);assert.equal(w.previous.parts.length,1);
+ assert.equal(raw.current.windowState,'active');assert.equal(raw.current.isComplete,false);
+ assert.equal(raw.current.observationState,'partial');assert.equal(raw.current.endGapMs,12*hour);
+ assert.equal(raw.periods.filter(p=>p.isEarlyReset).length,3);
+ const fullPrevious=block('whole','Plus',0,-168,-1/3600,[5,5,5,5],25,.25);
+ const whole=build([fullPrevious,d]);
+ assert.equal(whole.previous.windowState,'closed');
+ assert.equal(whole.previous.startGapMs,0);assert.equal(whole.previous.endGapMs,1000);
+ assert.equal(whole.previous.isComplete,true);assert.equal(whole.previous.observationState,'complete');
+ assert.equal(whole.weekly.previous.isComplete,true);
+ closeTo(whole.weekly.current.fullTokens,100000);
+ closeTo(whole.weekly.current.plusTokens,2000);
+ for(const group of [a,b,c]){
+  const reset=group.samples[0].reset,p=raw.periods.find(r=>r.reset===reset);
+  assert.equal(p.windowState,'early_reset');assert.ok(p.end<reset);
+  assert.equal(p.nominalStart,reset-week);assert.equal(p.nominalEnd,reset);
+  assert.equal(p.startGapMs,Math.max(0,p.firstAt-p.start));
+  assert.equal(p.endGapMs,Math.max(0,Math.min(clock,p.end)-p.lastAt));
+  assert.equal(p.firstRemainingPct,92);assert.equal(p.firstUsedPct,8);
+  assert.equal(p.lastRemainingPct,group.samples.at(-1).remaining);
+  assert.equal(p.lastUsedPct,100-p.lastRemainingPct);
+ }
+ // Plus capacities: 1200 / 3000 / 600 / 2000 tokens and $12 / 6 / 15 / 20.
+ // Token weights are 12,6,12,10; C has only 8 fully priced points.
+ const expected=[[62,10,12,12,1200,12],[100,20,6,6,3000,6],[144,1,12,8,600,15],[168,50,10,10,2000,20]];
+ for(const [offset,factor,spent,priced,tokenAmount,apiAmount] of expected){
+  const part=w.current.parts.find(p=>p.reset===at(offset));
+  assert.equal(part.multiplier,factor);closeTo(part.spentPct,spent);closeTo(part.costSpentPct,priced);
+  closeTo(part.plusTokens,tokenAmount);closeTo(part.plusCostUsd,apiAmount);
+ }
+ assert.equal(w.current.fullTokens,null);assert.equal(w.current.fullCostUsd,null);
+ closeTo(w.current.plusTokens,59600/40);closeTo(w.current.plusCostUsd,500/36);
+ closeTo(w.previous.plusTokens,1000);closeTo(w.previous.plusCostUsd,10);
+ closeTo(w.comparisons.tokens.changePct,49);closeTo(w.comparisons.costUsd.changePct,38.888889);
+ const edited=compareWeeklyHistory(raw,{plans:{'Pro Max':25},weeks:[{plan:'Pro Max',reset:end,multiplier:100}]});
+ closeTo(edited.current.plusTokens,1000);closeTo(edited.weekly.current.plusTokens,49600/40);
+ closeTo(edited.weekly.current.plusCostUsd,400/36);
+ closeTo(edited.weekly.comparisons.tokens.changePct,24);
+ closeTo(raw.weekly.current.plusTokens,1490);
+ const short=block('brief','Pro',100,35,35.25,[2,2,2],600,1.2);
+ const unknown=block('unknown','Team',100,35,53,[2,2,2],600,1.2);
+ const late=block('late','Pro',100,68,69.5,[2,2,2],600,1.2);
+ late.samples=late.samples.map(s=>({...s,remaining:s.remaining-63}));
+ for(const [part,reason] of [[short,'short_window'],[unknown,'unknown_multiplier'],[late,'late_sample']]){
+  const isolated=build([baseline,a,part,c,d]),point=isolated.weekly.current;
+  assert.equal(point.excludedParts,1);closeTo(point.excludedSpentPct,6);
+  assert.ok(point.excludedReasons.includes(reason));
+  assert.equal(point.parts.find(p=>p.reset===at(100)).excludedReason,reason);
+  closeTo(point.plusTokens,41600/34);closeTo(point.plusCostUsd,464/30);
+  assert.equal(isolated.periods.find(p=>p.reset===at(100)).fullTokens,60000);
+  const breakdown=ui.WeeklyHistoryContent({history:isolated});
+  const skipped=point.parts.findIndex(p=>p.reset===at(100));
+  const detail=lookup(breakdown,'pt-weekly-part-'+skipped);
+  assert.equal(detail.props['data-included'],'false');assert.match(visibleText(detail),/不计入/);
+  if(reason==='late_sample')assert.match(visibleText(detail),/保留记录，不计入.*缺少周期前段读数/);
+ }
+ // Extending only the clock range must not turn a 15-minute signal into a
+ // representative period. Neither an idle prefix/suffix nor an unpaired
+ // trailing drop may enter the comparison denominator through that shortcut.
+ for(const [offset,remaining] of [[29,92],[42,86],[42,80]]){
+  const padded={...short,samples:[...short.samples,{...short.samples[0],at:at(offset),remaining}]};
+  const observed=build([baseline,padded,d]);
+  const original=observed.periods.find(p=>p.reset===at(100));
+  assert.ok(original.observedSpanMs>4*hour);assert.equal(original.pairedSpanMs,15*60000);
+  assert.ok(original.flags.includes('short_window'));
+  assert.equal(observed.weekly.current.excludedParts,1);
+  assert.equal(observed.weekly.current.usedTokens,10000);
+  closeTo(observed.weekly.current.plusTokens,2000);closeTo(observed.weekly.current.plusCostUsd,20);
+ }
+ const uncovered={...d,samples:[...d.samples,{...d.samples.at(-1),at:at(153),remaining:72}]};
+ for(const list of [[baseline,uncovered],[baseline,short,uncovered]]){
+  const row=build(list).weekly;
+  assert.equal(row.current.spentPct,10);assert.equal(row.current.observedSpentPct,20);
+  assert.equal(row.current.unmatchedSpentPct,10);assert.equal(row.comparison.reason,'incomplete');
+  assert.equal(row.comparison.direction,'unknown');assert.equal(row.comparison.changePct,null);
+ }
+ // Exactly 8.2 of 12.3 points is two thirds. A binary rounding error must
+ // neither suppress this case nor admit a genuinely larger unpaired drop.
+ const fine=block('coverage','Pro Max',168,122,146,[2.05,2.05,2.05,2.05],205,.1025);
+ for(const excess of [-.000001,0,.000001]){
+  const last={...fine.samples.at(-1),at:at(153),remaining:79.7-excess};
+  const covered=build([baseline,short,{...fine,samples:[...fine.samples,last]}]).weekly;
+  closeTo(covered.current.spentPct,8.2);closeTo(covered.current.observedSpentPct,12.3+excess);
+  closeTo(covered.current.unmatchedSpentPct,4.1+excess);
+  for(const metric of ['tokens','costUsd']){
+   const comparison=covered.comparisons[metric];
+   assert.equal(comparison.reason,excess>0?'incomplete':null);
+   assert.equal(comparison.direction,excess>0?'unknown':'decrease');
+  }
+ }
+ const onlyBrief=block('brief-only','Pro Max',168,126,126.25,[2,2,2],600,1.2);
+ const weak=build([baseline,onlyBrief]);
+ assert.equal(weak.current.fullTokens,60000);
+ assert.equal(weak.weekly.current.plusTokens,null);assert.equal(weak.weekly.current.plusCostUsd,null);
+ assert.equal(weak.weekly.comparison.direction,'unknown');
+ const noUsage=build([baseline,{...d,usage:[]}]);
+ assert.equal(noUsage.weekly.current.plusTokens,null);assert.equal(noUsage.weekly.current.plusCostUsd,null);
+ assert.equal(noUsage.weekly.comparison.changePct,null);
+ const older=block('older','Plus',-168,-240,-210,[5,5,5,5],25,.25);
+ const missing=build([older,d]).weekly;
+ assert.equal(missing.comparison.direction,'unknown');assert.equal(missing.comparison.changePct,null);
+ assert.notEqual(missing.previous?.reset,older.samples[0].reset,'a missing week cannot be skipped');
+ // Neither half of a cross-boundary increment can be assigned. The event
+ // exactly at the new week's first reading is not counted a second time.
+ const split=block('split','Plus',48,-4,3,[2,2,2,2,2,2,2],10,.1);
+ for(const row of split.usage)if(row.at===base){row.total=99999;row.costUsd=500}
+ const crossed=build([split,d]).weekly;
+ for(const bin of [crossed.previous,crossed.current]){
+  const part=bin.parts.find(p=>p.reset===at(48));
+  assert.ok(part&&!part.excludedReason&&!part.flags.includes('late_sample'),'an ordinary period crossing a week must retain both safe fragments');
+ }
+ closeTo(crossed.previous.plusTokens,1000);closeTo(crossed.previous.plusCostUsd,10);
+ closeTo(crossed.current.plusTokens,26000/16);closeTo(crossed.current.plusCostUsd,260/16);
+ assert.ok([crossed.current,crossed.previous].some(p=>p.flags.includes('boundary_gap')||p.excludedReasons.includes('boundary_gap')));
+ const shortBucket={samples:d.samples.map(p=>({...p,mins:300,reset:p.at+60000,remaining:1})),usage:[]};
+ const clean=build([baseline,a,b,c,d,shortBucket]);
+ assert.equal(clean.periods.length,5);closeTo(clean.weekly.current.plusCostUsd,500/36);
+ return raw;
+}
+function anchoredCards(history){
+ let basis,selectedKey;
+ const card=(metric='costUsd')=>ui.WeeklyHistoryContent({history,basis,metric,selectedKey,
+  onBasis:(mode,key)=>{basis=mode;selectedKey=key}});
+ const at=(node,name)=>lookup(node,'pt-weekly-'+name);
+ const amount=(node,name)=>visibleText(at(node,name).children.find(n=>n?.tag==='strong'));
+ const chart=node=>node.children.find(n=>n?.tag===ui.QuotaUnitChart).props.points;
+ const first=card();
+ assert.equal(at(first,'basis-week').props['aria-pressed'],true);
+ assert.equal(at(first,'basis-reset').props['aria-pressed'],false);
+ assert.equal(chart(first).length,2);assert.equal(chart(first).filter(p=>p.value!=null).length,2);
+ assert.equal(amount(first,'current'),'$13.89');assert.equal(amount(first,'previous'),'$10.00');
+ assert.equal(amount(card('tokens'),'current'),'1,490');
+ assert.match(visibleText(at(first,'current')),/本周满额预测/);
+ assert.match(visibleText(at(first,'comparison')),/相比上周多了 38\.9%/);
+ assert.equal(at(first,'composition').tag,'details');
+ for(let i=0;i<4;i++)assert.equal(at(first,'part-'+i).props['data-included'],'true');
+ const partial=history.weekly.current.parts.findIndex(p=>p.plan==='Plus');
+ assert.match(visibleText(at(first,'part-'+partial)),/8 \/ 12 个百分点/);
+ const inspectIndex=history.weekly.current.parts.findIndex(p=>p.plan==='Pro Lite');
+ at(first,'inspect-'+inspectIndex).props.onClick();
+ assert.equal(basis,'reset');assert.equal(selectedKey,String(history.weekly.current.parts[inspectIndex].reset));
+ const native=card();
+ assert.equal(at(native,'basis-reset').props['aria-pressed'],true);
+ assert.equal(chart(native).length,5);
+ assert.match(visibleText(at(native,'current')),/本期/);
+ assert.doesNotMatch(visibleText(at(native,'comparison')),/相比上周/);
+ assert.equal(at(native,'selected').props['data-reset'],selectedKey);
+ assert.match(visibleText(at(native,'official')),/已用 8% → 20%.*提前重置/);
+ assert.equal(at(native,'composition'),undefined);
+ at(native,'basis-week').props.onClick();
+ assert.equal(basis,'weekly');assert.equal(amount(card(),'current'),'$13.89');
+ at(card(),'basis-reset').props.onClick();assert.equal(basis,'reset');
+ assert.match(visibleText(at(live,'raw-0')),/周限额.*7 天.*已用 30\.0%/);
+ assert.match(visibleText(live),/剩余70\.0%/);
 }
 try{
  const invalid=[
@@ -789,8 +1284,14 @@ try{
  const histories=normalizedWeeks();
  historicalCards(histories);
  comparisonCopy(histories);
+ await requestLifecycle();
+ limitedWeeklySamples();
+ anchoredCards(anchoredWeeks());
+ console.log('Anchored seven-day bins, three early resets, separate usage/price weights, overrides and boundary exclusions passed.');
  console.log('Weekly direction strings, steady signed differences and Token axis/card units passed.');
  await historicalRead();
+ await dormantOverride();
+ console.log('Dormant mixed-plan overrides, unchanged balances, unmatched usage and precise two-thirds coverage boundaries passed.');
  console.log('Normalized 100% weekly capacity, plan/period multipliers, early resets, missing weeks and +/-5% boundaries passed.');
  console.log('Measured weekly usage, pricing coverage, excluded scope, truncated records and snapshot binding passed.');
  console.log('Weekly measured vs full/segment estimates, toggle, partial-price labels and no false zeros passed.');

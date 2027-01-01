@@ -837,7 +837,9 @@ internal sealed class Strip: NativeWindow,IDisposable {
   }
   CreateHandle(cp);
   if(!Sys.IsChild(host,Handle)||Sys.GetParent(Handle)!=container){Dispose();throw new InvalidOperationException("child");}
-  if(!passThrough&&!Sys.SetLayeredWindowAttributes(Handle,0,255,2))throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+  if(!passThrough&&!Sys.SetLayeredWindowAttributes(Handle,0,255,2)){
+   int error=Marshal.GetLastWin32Error();Dispose();throw new System.ComponentModel.Win32Exception(error);
+  }
  }
  protected override void WndProc(ref Message m){
   if(m.Msg==0xf&&opaque!=null){
@@ -893,18 +895,37 @@ internal sealed class Strip: NativeWindow,IDisposable {
  }
  public bool Display(Spot s,Bitmap bmp,bool parked=false){
   if((!Sys.Visible(host)&&!(parked&&Sys.IsIconic(host)))||!Sys.IsWindow(Handle))return false;
-  {
-   if(opaque!=null)opaque.Dispose();
-   opaque=new Bitmap(s.w,s.h,PixelFormat.Format32bppRgb);
-   if(bmp.Width!=s.w||bmp.Height!=s.h){Hide();return false;}
-   using(var g=Graphics.FromImage(opaque)){g.Clear(s.fill);g.DrawImageUnscaled(bmp,0,0);}
-   if(!Sys.SetWindowPos(Handle,IntPtr.Zero,s.x,s.y,s.w,s.h,0x10|0x40|0x200))return false;
-   if(activity!=null&&!activity.Matches(s))DropLight();
-   PaintBar();
-   Sys.Box rect;var origin=Sys.Origin(host);Sys.GetWindowRect(Handle,out rect);
-   if(Math.Abs(rect.left-origin.X-s.x)>2||Math.Abs(rect.top-origin.Y-s.y)>2||rect.Width!=s.w||rect.Height!=s.h){Hide();return false;}
-   return true;
+  if(opaque!=null)opaque.Dispose();
+  opaque=new Bitmap(s.w,s.h,PixelFormat.Format32bppRgb);
+  if(bmp.Width!=s.w||bmp.Height!=s.h){Hide();return false;}
+  using(var g=Graphics.FromImage(opaque)){g.Clear(s.fill);g.DrawImageUnscaled(bmp,0,0);}
+  return Present(s);
+ }
+ // The loading screen is already opaque. Draw at native pixel dimensions
+ // into the retained repaint surface instead of copying a second full frame.
+ internal bool DisplaySolid(Spot s,Color background,Action<Graphics> paint){
+  if(s==null||s.w<=0||s.h<=0||paint==null||passThrough||!Sys.Visible(host)||!Sys.IsWindow(Handle))return false;
+  var next=new Bitmap(s.w,s.h,PixelFormat.Format32bppRgb);
+  bool shown=false;
+  try{
+   using(var g=Graphics.FromImage(next)){g.Clear(background);paint(g);}
+   var previous=opaque;opaque=next;
+   if(previous!=null)previous.Dispose();
+   shown=Present(s);return shown;
+  }finally{
+   if(!shown){
+    if(Object.ReferenceEquals(opaque,next))opaque=null;
+    next.Dispose();
+   }
   }
+ }
+ bool Present(Spot s){
+  if(!Sys.SetWindowPos(Handle,IntPtr.Zero,s.x,s.y,s.w,s.h,0x10|0x40|0x200))return false;
+  if(activity!=null&&!activity.Matches(s))DropLight();
+  PaintBar();
+  Sys.Box rect;var origin=Sys.Origin(host);Sys.GetWindowRect(Handle,out rect);
+  if(Math.Abs(rect.left-origin.X-s.x)>2||Math.Abs(rect.top-origin.Y-s.y)>2||rect.Width!=s.w||rect.Height!=s.h){Hide();return false;}
+  return true;
  }
  public void Dispose(){DropLight();if(Handle!=IntPtr.Zero){Hide();DestroyHandle();}if(opaque!=null){opaque.Dispose();opaque=null;}}
 }

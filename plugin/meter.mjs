@@ -104,6 +104,8 @@ export function lineEvent(state,bytes){
   const part=head.slice(head.indexOf('"payload"')+9);
   const kind=tag(part);
   if(type==='response_item'&&kind!=='function_call'&&kind!=='custom_tool_call'&&kind!=='message'&&!kind?.endsWith('_output'))return;
+  if(type==='response_item'&&kind==='message'&&!/"role"\s*:\s*"(user|developer)"/.test(part.slice(0,125)))return;
+  if(type==='event_msg'&&(kind==='item_started'||kind==='agent_message'||kind==='agent_reasoning'||kind==='user_message'))return;
   if(type==='event_msg'&&kind==='item_completed'&&!/CommandExecution|FileChange|McpToolCall|ImageView|Extension/.test(part))return;
   const at=Date.parse(/"timestamp"\s*:\s*"([^"]+)"/.exec(head)?.[1]);
   if(!Number.isFinite(at))return;
@@ -127,7 +129,7 @@ export function lineEvent(state,bytes){
   }
   if(!state.foreign||kind==='task_started')observe(state.stats,type,kind,at,bytes,part);
   if(type==='response_item'){
-    if((kind==='message'&&/"role"\s*:\s*"(user|developer)"/.test(part.slice(0,125)))||kind?.endsWith('_output'))state.start=at;
+    if(kind==='message'||kind?.endsWith('_output'))state.start=at;
     if(kind==='function_call'||kind==='custom_tool_call')state.pending=true;
     return;
   }
@@ -199,7 +201,7 @@ function consume(state,chunk,tail){
 export function readFileEvents(file,id,cache=stores){
   const stat=fs.statSync(file);
   let s=cache.get(file);
-  if(!s||s.id!==id||s.ino!==stat.ino||s.lastSize>stat.size||s.compressed&&s.lastSize!==stat.size||(s.lastSize===stat.size&&s.mtime!==stat.mtimeMs&&s.offset===stat.size)){
+  if(!s||s.id!==id||s.ino!==stat.ino||s.lastSize>stat.size||s.mtime>stat.mtimeMs||s.compressed&&s.lastSize!==stat.size||(s.lastSize===stat.size&&s.mtime!==stat.mtimeMs&&s.offset===stat.size)){
     s=fresh(id);s.ino=stat.ino;cache.set(file,s);
   }
   if(s.offset===stat.size){s.lastSize=stat.size;s.mtime=stat.mtimeMs;return s}
@@ -231,13 +233,33 @@ export function readFileEvents(file,id,cache=stores){
 }
 export function rowsFrom(state,now,cutoff=0){
   const {turns}=reconcile([state],0,now,()=>{});
-  return [...turns.values()].flat().filter(e=>e.at>=cutoff).sort((a,b)=>a.at-b.at);
+  const rows=[];let ordered=true;
+  for(const turn of turns.values())for(const event of turn)if(event.at>=cutoff){
+    if(rows.length&&event.at<rows[rows.length-1].at)ordered=false;
+    rows.push(event);
+  }
+  return ordered?rows:rows.sort((a,b)=>a.at-b.at);
 }
+// Share only the statement within one read-only connection. Timing rows may
+// arrive late, so every request reads its own thread and time range again.
+const startStatements=new WeakMap();
 function queryStarts(db,id,lower,upper){
   if(!db)return [];
+  const cached=startStatements.get(db);
   try{
-    return db.prepare("SELECT round(ts*1000+ts_nanos/1000000.0) AS t FROM logs WHERE thread_id=? AND ts>=? AND ts<=? AND target='feedback_tags' AND instr(feedback_log_body,'responses_websocket.stream_request')>0 ORDER BY ts,ts_nanos").all(id,Math.floor(lower/1000),Math.ceil(upper/1000)).map(r=>r.t);
-  }catch{return []}
+    const stmt=cached||db.prepare("SELECT round(ts*1000+ts_nanos/1000000.0) AS t FROM logs WHERE thread_id=? AND ts>=? AND ts<=? AND target='feedback_tags' AND instr(feedback_log_body,'responses_websocket.stream_request')>0 ORDER BY ts,ts_nanos");
+    if(!cached){
+      stmt.setReturnArrays?.(true);
+      startStatements.set(db,stmt);
+    }
+    const rows=stmt.all(id,Math.floor(lower/1000),Math.ceil(upper/1000));
+    return stmt.setReturnArrays?rows.map(row=>row[0]):rows.map(row=>row.t);
+  }catch(error){
+    startStatements.delete(db);
+    // Reopening the same SQLite handle finalizes its previous statements.
+    if(cached&&error?.code==='ERR_INVALID_STATE')return queryStarts(db,id,lower,upper);
+    return [];
+  }
 }
 export function getSamples(rows,starts){
   const samples=[];

@@ -1,9 +1,10 @@
 import fs from 'node:fs';
-import {join} from 'node:path';
+import {join,resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {createHash} from 'node:crypto';
 import {inflateRawSync} from 'node:zlib';
 import {DatabaseSync} from 'node:sqlite';
+import {spawnSync} from 'node:child_process';
 import assert from 'node:assert/strict';
 const dir=fs.mkdtempSync(join(process.cwd(),'events-'));
 process.env.CODEX_HOME=dir;
@@ -41,6 +42,10 @@ const cache=freeze();
 const plain=inflateRawSync(Buffer.from(cache,'base64')).toString();
 assert.doesNotMatch(plain,/PRIVATE_|REDACTED_FOLDER|main-fixture|agent-fixture|Sample|rollout|test-scope/);
 assert.equal(adopt('invalid format'),false);assert.equal(adopt(cache),true);
+const preflight=await fastSet({range:5,warmOnly:true},now);
+assert.equal(preflight.itemCount,cold.items.length,'warm count includes retries and errors');
+assert.deepEqual(preflight.items,[]);assert.equal(preflight.origins.size,0,'no project metadata for numeric warmup');
+assert.doesNotMatch(JSON.stringify(preflight),/PRIVATE_|REDACTED_FOLDER|main-fixture|agent-fixture|Sample|rollout|test-scope/);
 const warm=await fastSet({range:5},now);assert.equal(warm.hits,2);assert.equal(warm.scanned,0);
 const detail=snapshot('view:'+key,false,true).session;
 assert.equal(detail.agents.length,1);assert.equal(detail.telemetry.cacheHitPercent,80);
@@ -58,7 +63,32 @@ assert.equal((await fastSet({range:5},now)).items.length,6);
 assert.equal((await fastSet({range:5},now)).hits,1);
 const continued=await fastSet({range:5},now);
 assert.ok(continued.continued>=1);
+assert.equal(continued.liveHits,1);assert.equal(continued.scanned,0);
 assert.doesNotMatch(inflateRawSync(Buffer.from(freeze(),'base64')).toString(),/main-fixture|PRIVATE_MESSAGE|REDACTED_FOLDER/);
+// A live row may be reused in this process, but its measured timing can
+// arrive separately. Never serialize the provisional timing fields.
+{
+ const event=now-500,request=event-2000;
+ const frozen=()=>JSON.parse(inflateRawSync(Buffer.from(freeze(),'base64'))).files.flatMap(([,entries])=>entries);
+ assert.ok(!frozen().some(r=>r[0]===event));
+ const log=new DatabaseSync(join(dir,'logs_2.sqlite'));
+ try{
+  log.exec('CREATE TABLE logs(thread_id TEXT,ts INTEGER,ts_nanos INTEGER,target TEXT,feedback_log_body TEXT)');
+  log.prepare('INSERT INTO logs VALUES(?,?,?,?,?)').run('main-fixture',Math.floor(request/1000),request%1000*1000000,'feedback_tags','responses_websocket.stream_request');
+  const warmed=await fastSet({range:5,warmOnly:true},now+1);
+  assert.equal(warmed.itemCount,continued.items.length);assert.equal(warmed.items.length,0);
+  const live=await fastSet({range:5},event+29999);
+  assert.equal(live.liveHits,1);assert.equal(live.scanned,0);
+  const timed=live.items.find(r=>r.at===event);
+  assert.equal(timed.ms,2000);assert.equal(timed.rate,25);assert.equal(timed.estimate,false);
+  assert.ok(!frozen().some(r=>r[0]===event));
+  const stable=await fastSet({range:5},event+30000);
+  assert.equal(stable.promoted,1);assert.equal(stable.scanned,0);
+  assert.deepEqual(stable.items,live.items,'sealing a complete live row cannot change the totals');
+  assert.ok(frozen().some(r=>r[0]===event&&r[10]===2000&&r[11]===25&&r[12]===false));
+ }finally{log.close()}
+ console.log('PASS provisional numeric rows, late request timing, exact 30-second freeze boundary.');
+}
 // A weekly reset can fall mid-day. Filter by the completion timestamp, never by midnight.
 const week=7*86400000,reset=Math.floor((now-45000)/1000)*1000+week;
 const from=reset-week;
@@ -78,6 +108,42 @@ assert.equal(weekView.cycle.start,from);assert.equal(weekView.cycle.resetAt,rese
 assert.equal(weekView.rows.length,2);
 assert.doesNotMatch(JSON.stringify(weekView),/used_percent|PRIVATE_PLAN|rate_limits|remainingFraction|remaining_percent/);
 assert.equal(loadSet({range:9},now).from,from);
+// Exercise the real persistent worker, with a synthetic profile and no devices.
+// A switch may acknowledge the other slot, but cannot publish that slot's rows.
+{
+ const query={preset:'weeklyQuota',days:7,mask:true,incremental:true,devices:false,baseVersion:0,eventPage:false};
+ const commands=[
+  query,{...query,eventPage:true,baseVersion:1},{...query,baseVersion:1},{...query,eventPage:true,baseVersion:2},
+  {...query,mask:false,baseVersion:3},{...query,baseVersion:3},
+  '{',{...query,baseVersion:6},{...query,baseVersion:98765},{...query,refresh:true}
+ ];
+ const input=commands.map(q=>typeof q==='string'?q:JSON.stringify(q)).concat('quit','').join('\n');
+ const task=spawnSync(process.execPath,['--no-warnings',resolve(process.argv[2],'community-data.mjs')],{
+  cwd:dir,windowsHide:true,shell:false,timeout:20000,encoding:'utf8',input,
+  env:{SystemRoot:process.env.SystemRoot,CODEX_HOME:dir,PT_LOCAL_DATA:dir,HOME:dir,USERPROFILE:dir,TMP:dir,TEMP:dir}
+ });
+ assert.equal(task.status,0,'isolated dashboard worker did not shut down');
+ const packets=task.stdout.trim().split(/\r?\n/).filter(line=>!line.startsWith('@')).map(s=>JSON.parse(s));
+ assert.equal(packets.length,commands.length);
+ const [overview,events,back,again,open,masked,error,retry,missing,forced]=packets;
+ assert.equal(overview.rows.length,weekView.rows.length);assert.equal(overview.rangeId,9);
+ assert.ok(events.rows.length>overview.rows.length&&events.eventPage);
+ assert.equal(events.retainedVersion,overview.version);
+ for(const [value,prior,retained] of [[back,overview,events],[again,events,back]]){
+  assert.equal(value.retainedVersion,retained.version);
+  assert.equal(value.baseVersion,prior.version);assert.equal(value.reused,prior.rows.length);
+  assert.deepEqual(value.rows,[]);assert.deepEqual(value.errors,prior.errors);
+  assert.equal(value.from,prior.from);assert.equal(value.rangeId,prior.rangeId);
+ }
+ assert.equal(error.type,'error');
+ for(const value of [open,masked,retry,missing,forced]){
+  assert.equal(value.type,'data');assert.equal(value.rows.length,overview.rows.length);
+  assert.ok(!value.reused&&!value.segment,'rejected version must get a full result');
+ }
+ for(const value of [masked,retry,missing,forced])assert.deepEqual(value.rows,overview.rows);
+ assert.doesNotMatch(JSON.stringify([overview,events,back,again,masked,error,retry]),/PRIVATE_|REDACTED_FOLDER|main-fixture|agent-fixture|Sample|rollout|test-scope/);
+ console.log('PASS isolated worker, two exact revisions, page round trip, mask invalidation and malformed input recovery.');
+}
 await assert.rejects(()=>fastSet({range:9},reset),/NO_WEEK/);
 fs.appendFileSync(file,limit(reset+10,reset+week,10080,'codex','secondary')+'\n');
 db.prepare('update threads set updated_at_ms=? where id=?').run(reset+50,'main-fixture');
@@ -128,6 +194,40 @@ assert.deepEqual(twoDays.items.map(r=>r.at),[hi,hi-1,lo]);
 assert.deepEqual(loadSet(dayOpt,now+2).items.map(r=>r.at),[hi-1,lo]);
 db.prepare('delete from threads where id=?').run('local-day');
 console.log('Custom local dates, invalid calendar inputs and different end boundaries passed.');
+// A previously accepted file cannot authorize a different location or owner.
+{
+ // At least eight files exercise the directory revalidation fast path.
+ for(let i=10;i<17;i++){
+  const id='extra-'+i,local=join(root,'rollout-2000-01-01T00-00-00-00'+i+'.jsonl');
+  db.prepare('insert into threads values(?,?,?,?,?,?,?,?,?,?,?,?,?)').run(id,'Synthetic',null,'UNIT',local,'vscode',model,950,0,'test-scope','test-user',start,now);
+  fs.writeFileSync(local,usage(id,1,now-100000-i)+'\n');
+ }
+ await fastSet({range:5},now);
+ assert.ok((await fastSet({range:5},now)).hits>=7);
+ const outside=join(dir,'rollout-2000-01-01T00-00-00-008.jsonl');
+ fs.writeFileSync(outside,usage('main-fixture',999,now-1000,7777)+'\n');
+ const substitute=db.prepare("update threads set rollout_path=? where id='main-fixture'");
+ substitute.run(outside);
+ try{
+  const denied=await fastSet({range:5},now);
+  assert.equal(denied.missing,1);
+  assert.ok(denied.items.every(r=>r.output!==7777));
+  assert.ok([...denied.origins.values()].every(o=>o.thread!=='main-fixture'));
+ }finally{substitute.run(file)}
+ assert.equal((await fastSet({range:5},now)).missing,0);
+ const change=db.prepare("update threads set creator_user_id=? where id='agent-fixture'");
+ fs.appendFileSync(file,usage('main-fixture',999,now-1000,78)+'\n');
+ let altered=false;
+ try{
+  await assert.rejects(()=>fastSet({range:5},now,()=>{
+   if(!altered){altered=true;change.run('another-owner')}
+  }),/MULTI_SCOPE/);
+  assert.ok(altered);assert.equal(freeze(),'','a scope change while scanning cannot publish a cache');
+ }finally{change.run('test-user')}
+ const restored=await fastSet({range:5},now);
+ assert.equal(restored.items.filter(r=>r.output===78).length,1);
+ console.log('PASS canonical path rejection, mid-read identity change and recovery.');
+}
 db.exec("update threads set creator_user_id='different' where id='agent-fixture'");
 await assert.rejects(()=>fastSet({range:5},now),/MULTI_SCOPE/);
 await assert.rejects(()=>fastSet({range:9},now),/MULTI_SCOPE/);

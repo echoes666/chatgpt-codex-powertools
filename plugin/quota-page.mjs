@@ -3,8 +3,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {setImmediate as yieldTurn} from 'node:timers/promises';
 import {approvedFile,dbFor,fresh,lineEvent,rowsFrom} from './meter.mjs';
-import {createHmac,randomBytes} from 'node:crypto';
-import {createZstdDecompress,zstdDecompressSync} from 'node:zlib';
+import {parseResponseUsage} from './usage-core.mjs';
+import {createHmac,hash,randomBytes} from 'node:crypto';
+import {createZstdDecompress} from 'node:zlib';
 import {currentScope} from './conversations.mjs';
 import {codexCost,rateFor} from './cost.mjs';
 import {quotaSnapshot,observePlan,applicable,visitQuotaTail} from './indicators.mjs';
@@ -17,6 +18,19 @@ const empty=()=>({plan:null,asOf:null,groups:[{label:'Codex',weekly:null,short:n
 const homeDir=()=>path.resolve(process.env.CODEX_HOME||path.join(process.env.USERPROFILE||process.env.HOME,'.codex'));
 const home=homeDir();
 
+// Some indexes retain Unix seconds in legacy columns while their millisecond
+// fields are empty. Treat the end of a coarse second as an inclusive upper
+// bound for a possible gap. Actual observations still require event timestamps.
+function timeColumn(db,columns,name){
+ const ms=name+'_ms',value=columns.has(ms)?ms:'NULL';
+ // Keep ordinary range scans and ordering on their native indexes. Only a
+ // legacy row needs a conversion expression that would disable those indexes.
+ if(columns.has(ms)&&!db.prepare('SELECT 1 FROM threads WHERE ('+ms+' IS NULL OR '+ms+' BETWEEN 0 AND 9999999999) '+
+  'AND creator_account_id IS NOT NULL AND creator_user_id IS NOT NULL LIMIT 1').get())return ms;
+ const raw=columns.has(name)?'coalesce(nullif('+value+',0),'+name+')':value;
+ const tail=name==='updated_at'?'+999':'';
+ return 'CASE WHEN '+raw+' BETWEEN 1000000000 AND 9999999999 THEN '+raw+'*1000'+tail+' ELSE '+raw+' END AS '+ms;
+}
 // Only use indexed local files in a single identified scope. The scope is rechecked
 // after the asynchronous stages, never handed to the renderer.
 function candidates(from,now,quick,history=false){
@@ -29,23 +43,55 @@ function candidates(from,now,quick,history=false){
   const current=process.env.CODEX_THREAD_ID;
   if(current&&!db.prepare('SELECT 1 FROM threads WHERE id=? AND length(trim(creator_account_id))>0 AND length(trim(creator_user_id))>0').get(current))return [];
   const source=quick?"AND source IN ('appServer','vscode','cli','exec')":'';
-  const tokens=!quick&&db.prepare('PRAGMA table_info(threads)').all().some(c=>c.name==='tokens_used')?'tokens_used':'NULL AS tokens_used';
+  const columns=new Set(db.prepare('PRAGMA table_info(threads)').all().map(c=>c.name));
+  const tokens=!quick&&columns.has('tokens_used')?'tokens_used':'NULL AS tokens_used';
+  const times=['created_at','updated_at'].map(name=>timeColumn(db,columns,name)).join(',');
   // History is scanned newest to oldest. A budget cut can then be limited to
   // the unvisited past, without invalidating a fully covered recent period.
   const order=history?'max(coalesce(created_at_ms,0),coalesce(updated_at_ms,0)) DESC,':
    tokens==='tokens_used'?'CASE WHEN tokens_used=0 THEN 1 ELSE 0 END,':'';
-  return db.prepare('SELECT id,rollout_path,created_at_ms,updated_at_ms,'+tokens+' FROM threads WHERE creator_account_id IS NOT NULL AND creator_user_id IS NOT NULL '+
-   "AND length(trim(creator_account_id))>0 AND length(trim(creator_user_id))>0 "+source+
-   ' AND (updated_at_ms>=? OR created_at_ms>=?) AND (created_at_ms IS NULL OR created_at_ms<=?) ORDER BY '+order+'updated_at_ms DESC, id LIMIT ?')
+  const select='SELECT id,rollout_path,'+times+','+tokens+' FROM threads WHERE ';
+  const owned='creator_account_id IS NOT NULL AND creator_user_id IS NOT NULL AND length(trim(creator_account_id))>0 AND length(trim(creator_user_id))>0 '+source;
+  const dates='(updated_at_ms>=? OR created_at_ms>=?) AND (created_at_ms IS NULL OR created_at_ms<=?)';
+  const sql=times==='created_at_ms,updated_at_ms'?select+dates+' AND '+owned:
+   'SELECT id,rollout_path,created_at_ms,updated_at_ms,tokens_used FROM ('+select+owned+') WHERE '+dates;
+  return db.prepare(sql+' ORDER BY '+order+'updated_at_ms DESC, id LIMIT ?')
    .all(from,from,now,history?2*HISTORY_FILES+1:quick?MAX_FILES+1:MAX_CANDIDATES+1);
  }finally{db.close()}
 }
 function localFile(row,allowCompressed=false){
- const file=approvedFile(row.rollout_path);
+ let file=approvedFile(row.rollout_path);
  if(!file||!allowCompressed&&file.endsWith('.zst'))return null;
+ // An empty placeholder can coexist with its compressed sibling during
+ // archival. Never merge two files or replace a non-empty active log.
+ let before=fs.lstatSync(file);
+ if(allowCompressed&&before.isFile()&&!before.size){
+  const sibling=file.endsWith('.zst')?file.slice(0,-4):file+'.zst';
+  if(approvedFile(sibling)===sibling){
+   const alternate=fs.lstatSync(sibling);
+   if(alternate.isFile()&&alternate.size){file=sibling;before=alternate}
+  }
+ }
  const rel=path.relative(fs.realpathSync.native(home),file);
- if(!/^(?:sessions|archived_sessions)[\\/]/i.test(rel)||!fs.lstatSync(file).isFile())return null;
- return file;
+ if(!/^(?:sessions|archived_sessions)[\\/]/i.test(rel)||!before.isFile())return null;
+ return {file,before};
+}
+// NTFS file identifiers need not fit in a JavaScript Number. Distinct files
+// with rounded IDs must not be mistaken for hard links to the same ledger.
+function fileIdentity(file,s){
+ if(!s.ino)return file;
+ if(Number.isSafeInteger(s.ino)&&Number.isSafeInteger(s.dev))return s.dev+':'+s.ino;
+ const exact=fs.statSync(file,{bigint:true});
+ if(typeof exact.ino!=='bigint'||Number(exact.ino)!==s.ino||Number(exact.dev)!==s.dev||
+    Number(exact.size)!==s.size)throw Error('FILE_CHANGED');
+ return exact.dev+':'+exact.ino;
+}
+function stableRead(file,identity,before,after){
+ if(fileIdentity(file,after)!==identity||after.birthtimeMs!==before.birthtimeMs||after.size<before.size)return false;
+ // The read is bounded at the original length of a live, append-only log.
+ // For an equal-length rewrite a restored mtime does not prove continuity.
+ if(after.size>before.size)return !file.endsWith('.zst');
+ return after.mtimeMs===before.mtimeMs&&after.ctimeMs===before.ctimeMs;
 }
 function safeId(id){
  return typeof id==='string'&&/^[a-z][a-z0-9_.-]{0,62}$/i.test(id)&&
@@ -218,12 +264,37 @@ function finalize(w){
  v.estimateUsd=w.cost/ref.fraction;
  return 'ok';
 }
+// Keep one bounded, process-only set of verified current-week file results.
+// Never keep source text, paths, thread IDs, or direct response IDs. A new read
+// still checks the scope, index, canonical paths, file stamps and all size caps.
+const CACHE_UNITS=160000,CACHE_TTL=300000,nonce=ticketKey.toString('hex');
+let weeklyFiles=null;
+function stamp(file,id,s,identity){
+ if(!s.ino||![s.dev,s.ino,s.birthtimeMs,s.ctimeMs,s.mtimeMs,s.size].every(Number.isFinite))return null;
+ return hash('sha256',nonce+JSON.stringify([file,id,identity,s.birthtimeMs,s.ctimeMs,s.mtimeMs,s.size]));
+}
+function reuseLedger(scope,key,now,budget){
+ if(!key||!scope||weeklyFiles?.scope!==scope)return null;
+ const saved=weeklyFiles.files.get(key);
+ if(!saved||now<saved.at||now-saved.at>=CACHE_TTL||saved.oldest<now-WEEK*HISTORY_WEEKS)return null;
+ budget.bytes+=saved.bytes;
+ return saved;
+}
+async function checkpoint(budget){
+ if(budget.signal?.aborted)throw Error('CANCELLED');
+ if(Date.now()-budget.lastYield>=6){
+  await yieldTurn();budget.lastYield=Date.now();
+  if(budget.signal?.aborted)throw Error('CANCELLED');
+ }
+}
 // Parse only the event envelopes needed by the ledger. The shared parser
 // reconciles record + token_count mirrors. Check the owner before feeding it
 // task/snapshot events and retain explicit response IDs only for deduplication.
-function scanLedger(file,id,size,now,start,history=null){
+async function scanLedger(file,id,size,now,start,budget,history=false){
  const state=fresh(id),maxLine=65536;
- let foreign=false,otherGroup=false;
+ const from=Math.max(0,now-WEEK*HISTORY_WEEKS),before=budget.bytes;
+ let foreign=false,otherGroup=false,cacheable=!history&&!!budget.cache;
+ let oldest=now;
  const samples=[],unassigned=[];
  const ingest=bytes=>{
   const head=bytes.toString('latin1',0,Math.min(420,bytes.length));
@@ -237,38 +308,71 @@ function scanLedger(file,id,size,now,start,history=null){
   const owner=p?.thread_id??p?.threadId;
   if(owner!=null&&owner!==id){foreign=true;return}
   if(owner===id)foreign=false;
-  if(foreign)return;
-  const time=Date.parse(entry.timestamp);
+  if(foreign){
+   // A replay followed by an ownerless usage event cannot establish which
+   // thread paid for that event. Keep it out of both ledgers. Also exclude
+   // the affected historical drop so it cannot depress a capacity estimate.
+   if(record||p?.info?.last_token_usage||p?.tokenUsage?.last){
+    cacheable=false;
+    if(history){
+     const at=Date.parse(entry.timestamp);
+     if(!num(at)){state.broken++;return}
+     if(at>=from&&at<=now){
+      if(state.events.length+samples.length+unassigned.length>=HISTORY_ROWS)throw Error('HISTORY_LIMIT');
+      unassigned.push({from:at,to:at+1,uncertain:true});
+     }
+    }
+   }
+   return;
+  }
+  // Reuse the parsed envelope. Re-decoding dense response logs through
+  // lineEvent would parse every JSON object and timestamp a second time.
+  const response=record?parseResponseUsage(null,entry):null;
+  const time=record?response?.timestamp:Date.parse(entry.timestamp);
   if(!Number.isSafeInteger(time)){state.broken++;return}
-  if(history&&state.events.length+samples.length+unassigned.length>=HISTORY_ROWS)throw Error('HISTORY_LIMIT');
-  if(history&&p?.type==='token_count'&&p.rate_limits&&time>=start&&time<=now){
+  if(time>now)cacheable=false;
+  const count=state.events.length+samples.length+unassigned.length;
+  if(history&&count>=HISTORY_ROWS)throw Error('HISTORY_LIMIT');
+  if(cacheable&&count>=CACHE_UNITS)cacheable=false;
+  const limits=p?.type==='token_count'?(p.rate_limits??p.rateLimits):null;
+  if(!history&&limits&&limits.limit_id!=='codex'&&safeId(limits.limit_id)){
+   cacheable=false;
+   const q=quotaSnapshot(limits,time,now);
+   if(q?.primary||q?.secondary)otherGroup=true;
+  }
+  if((history||cacheable)&&limits&&time>=from&&time<=now){
    // A reset in the past must be valid at the time of that observation, not
    // at the time the page is opened. Never attach today's plan to an old row.
-   const sample=quotaSnapshot(p.rate_limits,time,time);
+   const sample=quotaSnapshot(limits,time,time);
    for(const bucket of [sample?.primary,sample?.secondary]){
     if(!bucket)continue;
-    if(p.rate_limits.limit_id==='codex'){
-     if(bucket.mins===10080)samples.push({at:time,reset:bucket.reset,remaining:bucket.remaining,plan:sample.plan});
-    }else if(safeId(p.rate_limits.limit_id)){
+    if(limits.limit_id==='codex'){
+     if(bucket.mins===10080){
+      oldest=Math.min(oldest,time);
+      samples.push({at:time,reset:bucket.reset,remaining:bucket.remaining,plan:sample.plan});
+     }
+    }else if(safeId(limits.limit_id)){
      unassigned.push({from:bucket.reset-bucket.mins*60000,to:bucket.reset});
     }
    }
    if(!p.info?.last_token_usage&&!p.tokenUsage?.last)return;
-  }else if(!history&&p?.type==='token_count'&&p.rate_limits&&safeId(p.rate_limits.limit_id)&&p.rate_limits.limit_id!=='codex'){
-   const q=quotaSnapshot(p.rate_limits,time,now);
-   if(q?.primary||q?.secondary)otherGroup=true;
   }
-  const prior=state.events.length;
-  lineEvent(state,bytes);
-  if(record&&state.events.length>prior){
-   const row=state.events.at(-1);
-   row.responseId=rowId(p);
-   if(history&&['standard','priority'].includes(p.service_tier))row.speedTier=p.service_tier;
-  }
+  if(!record){lineEvent(state,bytes);return}
+  if(response.threadId&&response.threadId!==state.id){state.foreign=true;state.dropSnapshot=true;return}
+  state.foreign=false;state.dropSnapshot=false;
+  state.turn=response.turnId||state.turn;
+  const u=p.usage,input=u.input_tokens??u.inputTokens,cached=u.cached_input_tokens??u.cachedInputTokens;
+  const write=u.cache_write_input_tokens??u.cacheWriteInputTokens;
+  const model=typeof p.model==='string'&&/^[a-zA-Z0-9._ -]{1,72}$/.test(p.model)?p.model:'';
+  state.events.push({kind:'record',key:response.key,at:time,turn:state.turn,model,total:response.total,
+   input:num(input)?input:null,cached:num(cached)?cached:null,output:response.outputTokens,
+   reasoning:response.reasoningOutputTokens,cacheWrite:num(write)?write:0,responseId:rowId(p),
+   speedTier:['standard','priority'].includes(p.service_tier)?p.service_tier:undefined});
+  state.prev=time;state.start=0;state.pending=false;
  };
  let carry=Buffer.alloc(0);
- const consume=chunk=>{
-  let pos=0;
+ const consume=async chunk=>{
+  let pos=0,lines=0;
   const join=part=>{
    if(!carry.length)return part;
    if(carry.length>maxLine)return carry;
@@ -278,48 +382,49 @@ function scanLedger(file,id,size,now,start,history=null){
    const end=chunk.indexOf(10,pos);
    if(end<0){carry=Buffer.from(join(chunk.subarray(pos,pos+maxLine+1)));break}
    ingest(join(chunk.subarray(pos,end)));
-    if(carry.length)carry=Buffer.alloc(0);
-    pos=end+1;
+   if(carry.length)carry=Buffer.alloc(0);
+   pos=end+1;
+   if(++lines%256===0)await checkpoint(budget);
   }
  };
- if(history)return readHistoryFile(file,size,consume,history).then(()=>{
-  if(carry.length){if(file.endsWith('.zst'))ingest(carry);else state.broken++}
-  return finish();
- });
- if(file.endsWith('.zst')){
-  consume(zstdDecompressSync(fs.readFileSync(file),{maxOutputLength:512*1024**2}));
-  if(carry.length)ingest(carry);
- }else{
-  const fd=fs.openSync(file,'r');
-  try{
-   const buf=Buffer.allocUnsafe(Math.min(size,1024*1024));
-   let pos=0;
-   while(pos<size){
-    const n=fs.readSync(fd,buf,0,Math.min(size-pos,buf.length),pos);
-    if(!n){state.broken++;break}
-    consume(buf.subarray(0,n));pos+=n;
-   }
-   if(carry.length)state.broken++;
-  }finally{fs.closeSync(fd)}
+ try{await readLedgerFile(file,size,consume,budget,history)}catch(err){
+  if(history||err.message!=='HISTORY_SHORT')throw err;
+  state.broken++;
  }
- return finish();
- function finish(){
-  // A conflicting mirror is not safe evidence for a full-cycle estimate.
-  const identifiers=new Map();
-  for(const row of state.events){
-   if(!row.responseId)continue;
-   const earlier=identifiers.get(row.responseId);
-   if(earlier&&!sameUsage(earlier,row))state.broken++;
-   else identifiers.set(row.responseId,row);
-  }
-  return {rows:rowsFrom(state,now,start),broken:!!state.broken,otherGroup,samples,unassigned};
+ if(carry.length){if(file.endsWith('.zst'))ingest(carry);else state.broken++}
+ await checkpoint(budget);
+ // A conflicting mirror is not safe evidence for a full-cycle estimate.
+ const identifiers=new Map(),cutoff=cacheable?from:start;
+ let ordered=true;
+ for(let i=0;i<state.events.length;i++){
+  if(i%1024===0)await checkpoint(budget);
+  const row=state.events[i];
+  if(!row.responseId){ordered=false;continue}
+  const earlier=identifiers.get(row.responseId);
+  if(earlier||row.responseId!==row.key||row.at<cutoff||row.at>now||
+     i&&row.at<=state.events[i-1].at)ordered=false;
+  if(earlier&&!sameUsage(earlier,row))state.broken++;
+  else identifiers.set(row.responseId,row);
  }
+ await checkpoint(budget);
+ // Only an already-ordered set of unique, in-range response records is
+ // identical to its reconciled result. Mirrors always use the full reconciler.
+ const rows=ordered?state.events:rowsFrom(state,now,cutoff);
+ if(rows.length)oldest=Math.min(oldest,rows[0].at);
+ for(let i=0;i<rows.length;i++){
+  if(i%512===0)await checkpoint(budget);
+  const r=rows[i],responseId=r.responseId?hash('sha256',nonce+r.responseId):null;
+  rows[i]={responseId,at:r.at,model:r.model,total:r.total,input:r.input,cached:r.cached,
+   output:r.output,cacheWrite:r.cacheWrite??r.write??0,speedTier:r.speedTier};
+ }
+ return {rows,broken:!!state.broken,otherGroup,samples,unassigned,cacheable,
+  at:now,oldest,bytes:budget.bytes-before};
 }
 function sameUsage(a,b){
  return ['at','total','input','output','cached','model'].every(k=>a[k]===b[k])&&
   (a.cacheWrite??a.write??0)===(b.cacheWrite??b.write??0);
 }
-async function enrich(result,now,scope,ready,basis){
+async function enrich(result,now,scope,ready,basis,signal){
  const views=result.groups.flatMap(group=>[group.weekly,group.short].filter(Boolean));
  const reject=reason=>{for(const view of views){
   view.estimateReason=reason;
@@ -332,6 +437,7 @@ async function enrich(result,now,scope,ready,basis){
   return {view,start:view.reset-view.mins*60000,...totals(),ref,segment:ref?.segment?totals():null};
  });
  const start=Math.min(...windows.map(w=>w.start));
+ const budget={bytes:0,lastYield:Date.now(),signal,cache:result.historyScopeId};
  const rates=new Map(),seenRows=new Map();
  function incomplete(last){
   for(const w of windows)if(!num(last)||last>=w.start)w.invalid=true;
@@ -362,58 +468,72 @@ async function enrich(result,now,scope,ready,basis){
   if(ready.scope!==scope||ready.range===0||!Array.isArray(ready.items)||!num(ready.missing)||!num(ready.broken)||
      !num(ready.from)||ready.from>start||!num(ready.to)||ready.to<result.asOf||ready.items.length>200000)return reject('incomplete');
   if(ready.missing||ready.broken)incomplete();
-  for(const row of ready.items)if(row?.kind==='usage')accept(row);
+  for(let i=0;i<ready.items.length;i++){
+   if(i%512===0)await checkpoint(budget);
+   const row=ready.items[i];if(row?.kind==='usage')accept(row);
+  }
  }else{
   const files=candidates(start,now,false);
   if(!files.length)return reject('incomplete');
   if(files.length>MAX_FILES)incomplete();
-  const seen=new Set(),jobs=[];let bytes=0,compressed=0;
+  const seen=new Set(),jobs=[],saved=new Map();let bytes=0,compressed=0,units=0;
   // Missing zero-use placeholders do not occupy a ledger read slot. Cap both
   // metadata and actual I/O independently and never project a capped period.
   for(const row of files.slice(0,MAX_CANDIDATES)){
+   await checkpoint(budget);
    if(jobs.length>=MAX_FILES){incomplete();break}
    const last=num(row.updated_at_ms)?Math.max(row.updated_at_ms,row.created_at_ms??0):null;
    try{
-    const file=localFile(row,true);
-    if(!file){if(row.tokens_used!==0)incomplete(last);continue}
-    const stat=fs.statSync(file),size=stat.size;
-    const key=stat.ino?stat.dev+':'+stat.ino:file;
+    const local=localFile(row,true);
+    if(!local){if(row.tokens_used!==0)incomplete(last);continue}
+    const {file,before:stat}=local,size=stat.size;
+    const key=fileIdentity(file,stat);
     if(seen.has(key)){incomplete(last);continue}
     seen.add(key);
     const archive=file.endsWith('.zst');
     if(size>512*1024**2||bytes+size>MAX_BYTES||archive&&compressed+size>64*1024**2){
      incomplete(last);continue;
     }
-    if(size===0){if(row.tokens_used>0)incomplete(last);continue}
+    if(size===0){if(row.tokens_used!==0)incomplete(last);continue}
     bytes+=size;if(archive)compressed+=size;
-    jobs.push({file,id:row.id,size,last,ino:stat.ino,mtime:stat.mtimeMs});
+    jobs.push({file,id:row.id,size,last,stat,identity:key});
    }catch{incomplete(last)}
   }
   const deadline=Date.now()+10000;
   for(let i=0;i<jobs.length;i++){
-   if(i%8===0)await yieldTurn();
+   if(!i)await yieldTurn();
+   await checkpoint(budget);
    if(i%32===0&&currentScope()!==scope)return reject('incomplete');
    if(Date.now()>deadline){incomplete();break}
-   const {file,id,size,last,ino,mtime}=jobs[i];
+   const {file,id,size,last,stat,identity}=jobs[i];
    try{
-    const ledger=scanLedger(file,id,size,now,start);
+    const key=budget.cache&&stamp(file,id,stat,identity);
+    const ledger=reuseLedger(budget.cache,key,now,budget)??await scanLedger(file,id,size,now,start,budget);
     if(ledger.otherGroup)return reject('multiple_groups');
     const after=fs.statSync(file);
-    if(after.ino!==ino||after.size<size||after.size===size&&after.mtimeMs!==mtime){incomplete(last);continue}
+    if(!stableRead(file,identity,stat,after)){incomplete(last);continue}
     if(ledger.broken)incomplete(last);
-    for(const row of ledger.rows)accept(row);
-   }catch{incomplete(last)}
+    else if(ledger.cacheable&&key&&stamp(file,id,after,identity)===key){
+     const cost=ledger.rows.length*3+ledger.samples.length+1;
+     if(units+cost<=CACHE_UNITS){units+=cost;saved.set(key,ledger)}
+    }
+    for(let j=0;j<ledger.rows.length;j++){
+     if(j%512===0)await checkpoint(budget);
+     accept(ledger.rows[j]);
+    }
+   }catch(err){if(signal?.aborted)throw err;incomplete(last)}
   }
+  if(budget.cache)budget.next={scope:budget.cache,files:saved};
  }
  for(const w of windows)w.view.estimateReason=finalize(w);
+ return budget.next;
 }
-// Stream the historical pass independently of the normal, smaller r34 read.
-// Limit *expanded* bytes as well as compressed input. The generator yields
-// between chunks so current usage queries can continue on this worker.
-async function readHistoryFile(file,size,consume,budget){
- async function checkpoint(){
-  if(Date.now()-budget.lastYield>=10){await yieldTurn();budget.lastYield=Date.now()}
-  if(budget.signal?.aborted||budget.bytes>16*1024**3||Date.now()>budget.deadline)throw Error('HISTORY_LIMIT');
+// Both reads yield between chunks, including during archive decompression.
+// The history pass additionally caps total expanded bytes and elapsed time.
+async function readLedgerFile(file,size,consume,budget,history){
+ async function check(){
+  await checkpoint(budget);
+  if(history&&(budget.bytes>16*1024**3||Date.now()>budget.deadline))throw Error('HISTORY_LIMIT');
  }
  const archive=file.endsWith('.zst');
  if(!archive){
@@ -421,10 +541,10 @@ async function readHistoryFile(file,size,consume,budget){
   try{
    const chunk=budget.buffer??=Buffer.allocUnsafe(1024*1024);
    for(let pos=0;pos<size;){
-    await checkpoint();
+    await check();
     const len=fs.readSync(fd,chunk,0,Math.min(chunk.length,size-pos),pos);
     if(!len)throw Error('HISTORY_SHORT');
-    consume(chunk.subarray(0,len));pos+=len;budget.bytes+=len;
+    await consume(chunk.subarray(0,len));pos+=len;budget.bytes+=len;
    }
   }finally{fs.closeSync(fd)}
   return;
@@ -437,10 +557,10 @@ async function readHistoryFile(file,size,consume,budget){
  let bytes=0;
  try{
   for await(const chunk of stream){
-   await checkpoint();
+   await check();
    bytes+=chunk.length;budget.bytes+=chunk.length;
    if(bytes>512*1024**2)throw Error('HISTORY_LIMIT');
-   consume(chunk);
+   await consume(chunk);
   }
  }finally{
   budget.signal?.removeEventListener('abort',stop);
@@ -456,6 +576,33 @@ function mergeGaps(ranges){
  }
  return out;
 }
+// The quick view samples a small set of recent, uncompressed main threads.
+// A full scan may find a later observation in an archive or a child thread.
+// Preserve the authenticated quick ticket. Extend only its history, and only
+// with evidence of the same plan and cycle. Clock drift cannot form a chain.
+function historyHead(points,cutoff,plan,current,conflict){
+ let observedThrough=cutoff,lo=current.reset,hi=lo,previous=current.remaining;
+ let i=points.length-1;
+ for(;i>=0&&points[i].at>cutoff;i--){
+  const p=points[i];
+  lo=Math.min(lo,p.reset);hi=Math.max(hi,p.reset);
+  if(p.plan!==plan||hi-lo>=60000){conflict=true;break}
+  observedThrough=Math.max(observedThrough,p.at);
+ }
+ if(!conflict&&hi!==lo){
+  for(let j=i+1;j<points.length;j++){
+   const p=points[j];
+   // A replenishment next to a changed reset is not clock drift.
+   if(p.remaining>previous+1){conflict=true;break}
+   previous=p.remaining;
+  }
+ }
+ if(conflict){
+  while(points.length&&points.at(-1).at>cutoff)points.pop();
+  return {observedThrough:points.at(-1)?.at??null,headStatus:'conflict'};
+ }
+ return {observedThrough,headStatus:observedThrough>cutoff?'newer_same_cycle':'aligned'};
+}
 async function loadHistory(result,scope,thread,now,signal){
  const {weeklyHistory}=await import('./indicators.mjs');
  const current=result.groups[0].weekly,from=Math.max(0,now-WEEK*HISTORY_WEEKS),to=now+1;
@@ -468,16 +615,17 @@ async function loadHistory(result,scope,thread,now,signal){
  const samples=new Map(),entries=[],ids=new Map(),rates=new Map(),modelKeys=new Map(),filesSeen=new Set(),holes=[],unassigned=[];
  const budget={bytes:0,lastYield:Date.now(),signal,soft:now+10500,deadline:now+11500};
  const drift=new Map(),cutoff=current.points.at(-1).at;
- let sourceBytes=0,archives=0,opened=0,lastCheck=Date.now();
+ let sourceBytes=0,archives=0,opened=0,lastCheck=Date.now(),headConflict=false,anchorSeen=false;
  function gap(lo,hi,target=holes){
   const start=num(lo)?Math.max(from,lo):from,end=num(hi)?Math.min(to,hi):to;
   if(start<end)target.push({from:start,to:end});
  }
  function addSample(point){
-  if(point.at>cutoff)return;
+  if(point.at===cutoff&&point.plan===result.plan&&point.reset===current.reset&&point.remaining===current.remaining)anchorSeen=true;
   const old=samples.get(point.at);
   if(old===null)return;
   if(old&&(old.remaining!==point.remaining||old.plan!==point.plan||Math.abs(old.reset-point.reset)>=60000)){
+   if(point.at>=cutoff)headConflict=true;
    samples.set(point.at,null);gap(point.at,point.at+1);return;
   }
   if(old&&old.reset!==point.reset){
@@ -508,7 +656,7 @@ async function loadHistory(result,scope,thread,now,signal){
  for(let i=0;i<files.length;i++){
   const row=files[i],last=Math.max(num(row.updated_at_ms)?row.updated_at_ms:0,num(row.created_at_ms)?row.created_at_ms:0);
   const hi=last?last+1:to,lo=num(row.created_at_ms)&&row.created_at_ms<hi?row.created_at_ms:from;
-  if(i%32===0||Date.now()-budget.lastYield>=12){await yieldTurn();budget.lastYield=Date.now()}
+  await checkpoint(budget);
   if(signal?.aborted||i%128===0||Date.now()-lastCheck>600){guard();lastCheck=Date.now()}
   if(opened>=HISTORY_FILES||i>=2*HISTORY_FILES||budget.bytes>16*1024**3||Date.now()>budget.deadline||
      (Date.now()>budget.soft&&hi<=now-2*WEEK)||entries.length>=HISTORY_ROWS||samples.size+drift.size>=HISTORY_ROWS){
@@ -517,11 +665,11 @@ async function loadHistory(result,scope,thread,now,signal){
    gap(from,hi);break;
   }
   try{
-   const file=localFile(row,true);
-   if(!file){if(row.tokens_used!==0)gap(lo,hi);continue}
-   const before=fs.statSync(file),size=before.size;
-   if(!size){if(row.tokens_used>0)gap(lo,hi);continue}
-   const key=before.ino?before.dev+':'+before.ino:file;
+   const local=localFile(row,true);
+   if(!local){if(row.tokens_used!==0)gap(lo,hi);continue}
+   const {file,before}=local,size=before.size;
+   if(!size){if(row.tokens_used!==0)gap(lo,hi);continue}
+   const key=fileIdentity(file,before);
    if(filesSeen.has(key)){gap(lo,hi);continue}
    filesSeen.add(key);
    const compressed=file.endsWith('.zst');
@@ -529,9 +677,11 @@ async function loadHistory(result,scope,thread,now,signal){
     gap(lo,hi);continue;
    }
    opened++;sourceBytes+=size;if(compressed)archives+=size;
-   const ledger=await scanLedger(file,row.id,size,now,from,budget);
+   const ledger=reuseLedger(result.historyScopeId,stamp(file,row.id,before,key),now,budget)??
+    await scanLedger(file,row.id,size,now,from,budget,true);
+   if(budget.bytes>16*1024**3){gap(lo,hi);continue}
    const after=fs.statSync(file);
-   if(after.ino!==before.ino||after.size<size||after.size===size&&after.mtimeMs!==before.mtimeMs){
+   if(!stableRead(file,key,before,after)){
     gap(lo,hi);continue;
    }
    if(ledger.broken)gap(lo,hi);
@@ -539,35 +689,48 @@ async function loadHistory(result,scope,thread,now,signal){
       ledger.unassigned.length+unassigned.length>HISTORY_ROWS){
     gap(lo,hi);continue;
    }
-   for(const p of ledger.samples)addSample(p);
-   for(const d of ledger.unassigned)gap(d.from,d.to,unassigned);
-   for(const usage of ledger.rows)addRow(usage);
-  }catch{gap(lo,hi)}
+   for(let j=0;j<ledger.samples.length;j++){
+    if(j%1024===0)await checkpoint(budget);
+    addSample(ledger.samples[j]);
+   }
+   for(let j=0;j<ledger.unassigned.length;j++){
+    if(j%1024===0)await checkpoint(budget);
+    const d=ledger.unassigned[j];gap(d.from,d.to,d.uncertain?holes:unassigned);
+   }
+   for(let j=0;j<ledger.rows.length;j++){
+    if(j%512===0)await checkpoint(budget);
+    addRow(ledger.rows[j]);
+   }
+  }catch(err){if(signal?.aborted)throw err;gap(lo,hi)}
  }
+ await checkpoint(budget);
  guard();
  const points=[...samples.values(),...drift.values()].filter(p=>p&&samples.get(p.at)).sort((a,b)=>a.at-b.at);
- if(!points.some(p=>p.at===cutoff&&p.plan===result.plan&&p.reset===current.reset&&p.remaining===current.remaining))return null;
+ if(!anchorSeen)return null;
+ const range={historyStart:from,historyEnd:now,...historyHead(points,cutoff,result.plan,current,headConflict)};
  const excluded=mergeGaps(unassigned),gaps=mergeGaps([...holes,...excluded]);
  let skip=0;
  const usage=entries.sort((a,b)=>a.at-b.at).filter(row=>{
   while(skip<excluded.length&&row.at>=excluded[skip].to)skip++;
   return skip===excluded.length||row.at<excluded[skip].from;
  });
- const summary=weeklyHistory({now,plan:result.plan,currentReset:current.reset,samples:points,usage,
+ await checkpoint(budget);
+ const summary=weeklyHistory({now,plan:result.plan,currentReset:current.reset,samples:points,usage,...range,
   incomplete:gaps.length>0,gaps});
  guard();
- return summary;
+ return {...summary,...range};
 }
 export async function quotaOverview(options={}){
  const now=Date.now(),thread=process.env.CODEX_THREAD_ID;
  try{
+  if(options?.signal?.aborted)return empty();
   if(home!==homeDir()||home.startsWith('\\\\')||!fs.lstatSync(path.join(home,'state_5.sqlite')).isFile())return empty();
   const scope=currentScope(),index=new Map(),seen=new Set();
   let tail;
   for(const row of candidates(now-WEEK,now,true)){
    if(seen.size>=24)break;
    try{
-    const file=localFile(row);if(!file||seen.has(file))continue;
+    const file=localFile(row)?.file;if(!file||seen.has(file))continue;
     seen.add(file);tail??=Buffer.allocUnsafe(TAIL);
     visitQuotaTail(file,row.id,(p,at)=>collect(index,p.rate_limits,at,now),tail);
    }catch{/* Other same-scope files may still contain usable observations. */}
@@ -596,14 +759,16 @@ export async function quotaOverview(options={}){
     result.weeklyHistory=history;
    }catch{/* Preserve only the quick read when a scan cannot be verified. */}
   }
+  let next;
   if(options?.history!==true&&options?.enrich===true&&result.asOf!=null&&
      (!Object.hasOwn(options,'snapshotId')||options.snapshotId===result.snapshotId)){
-   try{await enrich(result,now,scope,options.set,basis)}catch{
+   try{next=await enrich(result,now,scope,options.set,basis,options.signal)}catch{
     for(const g of result.groups)for(const v of [g.weekly,g.short])if(v)Object.assign(v,emptyLedger(),{partialUsage:true,estimateReason:'incomplete'});
    }
   }
-  if(home!==homeDir()||thread!==process.env.CODEX_THREAD_ID||currentScope()!==scope)return empty();
+  if(options?.signal?.aborted||home!==homeDir()||thread!==process.env.CODEX_THREAD_ID||currentScope()!==scope)return empty();
   if((options?.enrich===true||options?.history===true)&&result.groups.some(g=>[g.weekly,g.short].some(w=>w&&w.reset<=Date.now())))return quotaOverview();
+  if(next)weeklyFiles=next;
   return result;
  }catch{return empty()}
 }

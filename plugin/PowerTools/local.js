@@ -8,6 +8,11 @@ let page=0,preset='weeklyQuota',theme='dark',filter=null,data=null,view=null,pre
 // The host serializes reads. Keep the one outstanding request separate from
 // the latest intent and from the immutable base the view actually accepted.
 let flight=null,latest=null,accepted=null,lastVersion=0,paint=0;
+// An alternate version is only a candidate for a new read. It is never
+// displayed until the host has checked the scope and acknowledged the rows.
+const bindings=new WeakMap();
+let alternate=null,alternateTimer=null;
+const MAX_BASE_ROWS=100000,BASE_TTL=30000;
 let periodTimer=null,freshUntil=0;
 const empty=()=>({rows:[],errors:[],catalog:[],prices:{},asOf:Date.now(),sessions:0});
 const isPeriod=()=>preset==='weeklyQuota'&&(page===0||drilled);
@@ -20,18 +25,41 @@ function memo(table,key,compute){
  if(!table.has(key))table.set(key,compute(key));
  return table.get(key);
 }
+// The packaged AGY summary uses the same 32 relative buckets for the usage
+// chart and model health. An advancing clock may reuse it only if visibility
+// and bucket assignment are unchanged for every immutable input record.
+function sameBuckets(rows,old,range){
+ if(rows.length<1500||old.start!==range.start||old.status!==range.status||old.value?.points?.length!==32)return false;
+ const start=range.start,lo=Math.min(old.end,range.end),hi=Math.max(old.end,range.end);
+ if(!Number.isSafeInteger(start)||!Number.isSafeInteger(lo)||!Number.isSafeInteger(hi)||lo<=start)return false;
+ const narrow=lo-start,wide=hi-start,floor=Math.floor,finite=Number.isFinite;
+ for(const row of rows){
+  const time=row.timestampMs;
+  if(!finite(time)||time<start||time>=hi)continue;
+  if(time>=lo||floor((time-start)/narrow*32)!==floor((time-start)/wide*32))return false;
+ }
+ return true;
+}
 const cache=globalThis.__ptCache={
  reprice(){
   if(data)projected.delete(data);
+  if(accepted)projected.delete(accepted);
+  if(alternate)projected.delete(alternate);
   if(latest?.preparing)projected.delete(latest.preparing);
  },
  project:(x,convert)=>memo(projected,x,v=>({...convert(v,v.prices||{}),asOf:v.asOf+1})),
  summary(rows,range,models,source){
-  if(source!=='all'||models?.length)return stats.summarizeRequests(rows,range,models,{source});
+  if(source!=='all'||models?.length||typeof range.match==='function')return stats.summarizeRequests(rows,range,models,{source});
   const old=summaries.get(rows);
-  if(old&&old.start===range.start&&old.end===range.end)return old.value;
-  const value=stats.summarizeRequests(rows,range,[],{source:'all'});
-  summaries.set(rows,{start:range.start,end:range.end,value});return value;
+  if(old&&old.start===range.start&&(old.end===range.end||sameBuckets(rows,old,range)))return old.value;
+  let value=stats.summarizeRequests(rows,range,[],{source:'all'});
+  // Time changes affect bucket boundaries. Keep the newly computed summary,
+  // but reuse project/variant results only for the identical ordered members.
+  const selected=value.requests,prior=old?.value.requests;
+  if(prior&&selected&&prior.length===selected.length&&selected.every((row,i)=>row===prior[i])){
+   value={...value,requests:prior};
+  }
+  summaries.set(rows,{start:range.start,end:range.end,status:range.status,value});return value;
  },
  projects:rows=>memo(projects,rows,stats.summarizeProjects),
  routing:rows=>memo(routes,rows,r=>stats.annotateModelRoutingSwitches(r,{accountTimeline:[]})),
@@ -152,22 +180,72 @@ function schedule(){
  if([15,30,60].includes(prefs.interval))timer=setInterval(()=>{if(prefs.enabled!==false&&!document.hidden&&!loading&&[0,1,2].includes(page))load(true)},prefs.interval*1000);
 }
 function clearData(dropBase=false){
- data=empty();freshUntil=0;if(dropBase)accepted=null;
+ cancelWarmup();
+ data=empty();freshUntil=0;
+ if(dropBase){accepted=null;keepAlternate(null)}
 }
 function query(){
  return {preset,days:prefs.days,devices:!!prefs.devices,peerT3:!!prefs.peerT3,peerOrca:!!prefs.peerOrca,peerAcp:prefs.peerAcp!==false,peerSafety:!!prefs.peerSafety,mask:prefs.mask===true,estimate:prefs.estimate!==false,
   cli:prefs.cli!==false,children:prefs.includeChildren!==false,eventPage:!drilled&&(page===1||page===2)};
 }
-function matches(request){
- const q=query();return request&&Object.keys(q).every(k=>q[k]===request.query[k]);
+function matches(request,q=query()){
+ return request&&Object.keys(q).every(k=>q[k]===request.query[k]);
+}
+function keepAlternate(snapshot){
+ clearTimeout(alternateTimer);
+ alternate=snapshot;
+ if(!snapshot)return;
+ const {at,midnight}=bindings.get(snapshot);
+ const until=Math.min(at+BASE_TTL,midnight,snapshot.cycle?.resetAt??Infinity);
+ alternateTimer=setTimeout(()=>{if(alternate===snapshot)alternate=null},Math.max(1,until-Date.now()));
+}
+function usableBase(s,at){
+ const binding=s&&bindings.get(s);
+ return binding&&binding.at<=at&&at-binding.at<BASE_TTL&&at<binding.midnight&&s.rows.length<=MAX_BASE_ROWS&&
+  Number.isSafeInteger(s.version)&&s.version>0&&(!s.cycle||s.cycle.start<=at&&at<s.cycle.resetAt);
+}
+function readBase(request){
+ if(request.full)return null;
+ const now=Date.now();
+ if(alternate&&!usableBase(alternate,now))keepAlternate(null);
+ if(alternate&&matches(bindings.get(alternate),request.query))return alternate;
+ return usableBase(accepted,now)?accepted:null;
+}
+function acknowledge(msg,request){
+ const at=Date.now(),midnight=new Date(at);
+ midnight.setHours(24,0,0,0);
+ const retained=msg.retainedVersion;
+ keepAlternate(!request.full&&Number.isSafeInteger(retained)&&retained>0&&retained<msg.version?
+  [accepted,alternate].find(s=>s?.version===retained&&s.eventPage!==msg.eventPage&&usableBase(s,at)&&
+   s.rows.length+msg.rows.length<=MAX_BASE_ROWS)||null:null);
+ bindings.set(msg,{query:request.query,at,midnight:+midnight});
+ accepted=data=msg;
+ freshUntil=Math.min(at+12000,+midnight);
+}
+function sameValue(a,b){return a===b||JSON.stringify(a)===JSON.stringify(b)}
+function reuseProjection(old,msg){
+ // A row acknowledgement covers request fields only. Prices, device names,
+ // models and error rows arrive independently and must match before reuse.
+ const prior=projected.get(old);
+ if(!prior||old.current!==msg.current||old.devices!==msg.devices||old.unknownThread!==msg.unknownThread||
+    !sameValue(old.errors,msg.errors)||!sameValue(old.catalog,msg.catalog)||!sameValue(old.prices,msg.prices))return false;
+ msg.catalog=old.catalog;msg.prices=old.prices;msg.errors=old.errors;
+ const same=old.eventPage===msg.eventPage&&old.preset===msg.preset&&old.rangeId===msg.rangeId&&
+  old.days===msg.days&&old.from===msg.from&&old.asOf===msg.asOf&&sameValue(old.cycle,msg.cycle);
+ // Row identity keeps event indices usable across tabs. The observation time
+ // and range still belong to the NEW response, including on periodic refresh.
+ projected.set(msg,same?prior:{...prior,asOf:msg.asOf+1});
+ return same;
 }
 function dispatch(){
  if(flight||!latest)return;
  flight=latest;
- send('read',{...flight.query,baseVersion:flight.full?0:accepted?.version||0,refresh:flight.refresh,progress:true});
+ flight.base=readBase(flight);
+ send('read',{...flight.query,baseVersion:flight.base?.version||0,refresh:flight.refresh,progress:true});
 }
 function load(refresh=false,full=false){
  if(globalThis.__ptSuite?.toolOnly?.())return;
+ if(full)keepAlternate(null);
  latest={query:query(),refresh:refresh||!!latest?.refresh,full:full||!!latest?.full};
  loading=true;info.textContent='正在整理本机记录…';dispatch();
 }
@@ -299,8 +377,7 @@ function action(kind,value){
   if(page===4&&!accepted&&!latest){load();draw();return}
   const reusable=Date.now()<freshUntil&&(
    page===0&&preset===data.preset&&!data.eventPage&&(!isPeriod()||periodReady())||
-   page===0&&preset==='today'&&data.rangeId===1||
-   (page===1||page===2)&&(data.eventPage&&prefs.days===data.days||prefs.days===1&&data.rangeId===1)
+   (page===1||page===2)&&(data.eventPage&&prefs.days===data.days||prefs.days===1&&data.rangeId===1&&data.preset==='today'&&!data.onCurrent)
   );
   showPage(page>=3||reusable);return
  }
@@ -337,11 +414,11 @@ async function read(msg){
  if(request!==latest){dispatch();return}
  if(!matches(request)){load(true,true);return}
  if(msg.type==='data'){
-  const old=accepted;
+  const old=request.base;
   let same=false;
   if(msg.segment){
    const {start,offset,length}=msg.segment;
-   if(old?.version!==msg.baseVersion||![start,offset,length].every(n=>Number.isSafeInteger(n)&&n>=0)||
+   if(!old||old.version!==msg.baseVersion||![start,offset,length].every(n=>Number.isSafeInteger(n)&&n>=0)||
       start+length>old.rows.length||offset>msg.rows.length||msg.reused){load(true,true);return}
    const rows=msg.rows.slice(0,offset),count=msg.rows.length+length;
    for(let i=0;i<length;i++){
@@ -352,9 +429,11 @@ async function read(msg){
    msg.rows=rows.concat(msg.rows.slice(offset));
   }
   if(msg.reused){
-   if(old?.version!==msg.baseVersion||msg.reused>old.rows.length||msg.reused<1){load(true,true);return}
-   same=!msg.rows.length&&msg.reused===old.rows.length&&old.preset===msg.preset&&old.current===msg.current&&old.rangeId===msg.rangeId&&old.eventPage===msg.eventPage&&old.from===msg.from&&old.days===msg.days&&JSON.stringify(old.errors)===JSON.stringify(msg.errors);
-   msg.rows=same?old.rows:msg.rows.concat(old.rows.slice(-msg.reused));
+   if(!old||old.version!==msg.baseVersion||!Number.isSafeInteger(msg.reused)||msg.reused>old.rows.length||msg.reused<1){load(true,true);return}
+   if(!msg.rows.length&&msg.reused===old.rows.length){
+    msg.rows=old.rows;
+    same=reuseProjection(old,msg);
+   }else msg.rows=msg.rows.concat(old.rows.slice(-msg.reused));
   }
   if(!same&&msg.rows.length>=1500){
    request.preparing=msg;
@@ -364,12 +443,10 @@ async function read(msg){
   if(request!==latest)return;
   if(!matches(request)){load(true,true);return}
   const alreadyShown=same&&data===old;
-  loading=false;latest=null;accepted=data=msg;freshUntil=Date.now()+12000;
+  loading=false;latest=null;acknowledge(msg,request);
   if(notice.textContent!==historyFailure)notice.hidden=true;
   if(isPeriod()&&!periodReady()){clearData(true);draw();info.textContent='等待新的周期记录';return}
   if(alreadyShown){
-   const saved=projected.get(old);
-   if(saved)projected.set(msg,saved);
    if(globalThis.__ptSuite.isQuick())draw();else updateStatus();
    return
   }

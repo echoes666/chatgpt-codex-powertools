@@ -352,7 +352,7 @@ function QuotaPeriod({period,weekly,index,now,groupLabel,open,setOpen,attributab
  const points=quotaSeries(period,now),latest=points.at(-1),observed=latest?.atMs;
  const current=observed<=now&&Math.abs(latest.fraction*100-pct)<1e-6;
  const pace=current&&weekly?quotaWeeklyPace(period,observed,now):null;
- const showReset=reset&&!(pct===100&&!period?.description);
+ const showReset=reset&&(weekly||!(pct===100&&!period?.description));
  const hint=showReset?text('重置时间','Reset time')+' '+quotaDateLabel(reset,true):label;
  const title=text('查看额度消耗曲线','View quota burn curve');
  const buttonKey=key+'-'+reset+'-'+groupLabel;
@@ -362,8 +362,10 @@ function QuotaPeriod({period,weekly,index,now,groupLabel,open,setOpen,attributab
   observedFraction:pct/100,likelyReset:false,tone:pct<10?'critical':pct<25?'warning':'ok'};
  return h('div',{className:'pt-quota pt-local-period','data-testid':'pt-quota-'+key},
   h('div',{className:'pt-row','data-pt-tip':pace?.tooltip||(current?text('观测于 ','Observed ')+quotaDateLabel(observed):hint),'data-testid':weekly?'agy-quota-panel-weekly-row-'+index:undefined},
-   h('span',null,label),
-   h('span',{className:'pt-local-quota-value'},h('span',null,pctText),
+   weekly?h('span',{className:'pt-weekly-raw','data-testid':'pt-weekly-raw-'+index},
+    h('span',null,label+text(' · 7 天',' · 7 days')),
+    h('span',null,text('已用 ','Used ')+(100-pct).toFixed(1)+'%')):h('span',null,label),
+   h('span',{className:'pt-local-quota-value'},weekly&&h('span',{className:'pt-weekly-left'},text('剩余','Left')),h('span',null,pctText),
     h('span',{className:'pt-burn-anchor','data-testid':'pt-quota-history-'+key,'aria-expanded':opened,onClick:toggle},
      h('button',{ref:anchor,className:'pt-burn-trigger',type:'button','aria-expanded':opened,'aria-controls':opened?id:undefined,
        'data-pt-tip':opened?undefined:title,'aria-label':title,'data-testid':'agy-quota-burn-trigger-active-'+index+'-'+(weekly?0:1),onClick:toggle},
@@ -375,7 +377,7 @@ function QuotaPeriod({period,weekly,index,now,groupLabel,open,setOpen,attributab
     'data-pt-tip':pace.tickTip,'aria-hidden':true,style:{left:pace.tick+'%'}})),
   h('div',{className:'pt-row pt-local-quota-meta'},
    quotaBreakdown(period,key,weekly,current,attributable,metrics,showUsage,toggleUsage,retry),
-   h('span',{className:'pt-muted',title:hint,'data-pt-tip':hint},showReset?quotaDateLabel(reset):'')),
+   h('span',{className:'pt-muted',title:hint,'data-pt-tip':hint},showReset?(weekly?text('重置 ','Resets '):'')+quotaDateLabel(reset):'')),
   opened&&h(QuotaFloating,{anchor,id,info,pace,setOpen}));
 }
 // Weekly history is a separate calculation. Only backend-normalized full
@@ -385,6 +387,9 @@ function weeklyFactor(n){return Number.isFinite(n)&&n>=.01&&n<=1000}
 function weeklyTime(n){return Number.isSafeInteger(n)&&n>0&&n<=8640000000000000}
 function weeklyFlags(o){return Array.isArray(o?.flags)?o.flags:[]}
 function weeklyKey(p){return p?String(p.key??p.reset):''}
+const weeklySpan=7*86400000;
+function alignedWeek(p){return p?.basis==='Plus'&&Array.isArray(p.parts)}
+function alignedHistory(h){return h?.weekly?.basis==='Plus'&&h.weekly.mode==='weekly'&&Array.isArray(h.weekly.periods)}
 function weeklyDate(p,full=false){
  if(!p||!weeklyTime(p.start)||!weeklyTime(p.end)||p.end<=p.start)return text('日期未知','Unknown dates');
  const start=new Date(p.start),end=new Date(p.end),long=full||start.getFullYear()!==end.getFullYear();
@@ -392,12 +397,20 @@ function weeklyDate(p,full=false){
  return label(p.start)+' – '+label(p.end);
 }
 function weeklyPlanLabel(p){
+ if(alignedWeek(p)){
+  const plans=Array.isArray(p.plans)?p.plans.filter(v=>typeof v==='string'&&v):[];
+  if(plans.length>1)return text('多档分段折算','Multiple tiers');
+  if(!p.parts.length)return text('无有效采样','No readings');
+  if(!p.plan||!weeklyFactor(p.multiplier))return text('按区间折算','By interval');
+ }
  const tier=weeklyPlans.find(([plan])=>plan===p?.plan);
  const plan=tier?tier[0]+' ('+tier[2]+')':p?.plan||text('套餐未知','Unknown plan');
  return plan+(weeklyFactor(p?.multiplier)?' · '+p.multiplier+'×':' · '+text('倍率未知','Unknown factor'));
 }
 function weeklyUnit(p,metric){
- if(!weeklyFactor(p?.multiplier)||weeklyFlags(p).includes('mixed_plans'))return null;
+ // An aligned week may join several already normalized tiers. An aggregate
+ // does not have a meaningful single multiplier. Never divide it again.
+ if(!alignedWeek(p)&&(!weeklyFactor(p?.multiplier)||weeklyFlags(p).includes('mixed_plans')))return null;
  const value=metric==='tokens'?p.plusTokens:p.plusCostUsd;
  return Number.isFinite(value)&&value>0?value:null;
 }
@@ -409,6 +422,12 @@ function weeklyAmount(n,metric){
 }
 function weeklyExplanation(key){
  switch(key){
+  case 'partial_week':return text('仅部分区间计入','Partial intervals only');
+  case 'boundary_gap':return text('跨越周界，无法可靠拆分','Crosses a week boundary and cannot be split reliably');
+  case 'limited_span':return text('观测跨度较短','Limited coverage');
+  case 'scan_boundary':return text('本机记录只覆盖部分周期','History covers only part of this cycle');
+  case 'delayed_reset':return text('重置时间顺延','Delayed reset');
+  case 'unknown_plan':return text('套餐无法确认','Plan unavailable');
   case 'no_current':return text('缺少本期记录','No current record');
   case 'no_previous':return text('没有上期记录','No previous record');
   case 'missing_week':return text('缺少相邻周记录，无法环比','Missing adjacent week');
@@ -420,6 +439,10 @@ function weeklyExplanation(key){
   case 'conflict':return text('额度记录冲突','Conflicting quota readings');
   case 'missing_price':return text('缺少有效 API 参考价','Missing API reference prices');
   case 'partial_price':return text('仅按完整报价区间估算','Estimated only from fully priced intervals');
+  case 'short_window':return text('短时样本','Short observation window');
+  case 'concentrated':return text('样本集中','Concentrated sample');
+  case 'late_sample':return text('缺少周期前段读数','Missing early readings');
+  case 'unmatched_usage':return text('部分扣量未匹配到请求','Some usage could not be matched to requests');
   case 'mixed_models':return text('涉及多个模型','Multiple models used');
   case 'mixed_plans':return text('同一周期内更换了套餐','Plan changed within a cycle');
   case 'plan_change':return text('套餐有变动','Plan changed');
@@ -432,18 +455,44 @@ function weeklyExplanation(key){
 }
 function weeklyWarnings(p){
  const flags=[...new Set(weeklyFlags(p))].filter(flag=>['sparse','insufficient_samples','gap','mixed_models','different_models','different_speed','cache_change','conflict','jump','plan_change','early_reset',
-  'missing_week','unknown_multiplier','missing_price','partial_price','mixed_plans','incomplete'].includes(flag));
+  'missing_week','unknown_multiplier','missing_price','partial_price','mixed_plans','incomplete','short_window','concentrated','late_sample','unmatched_usage','partial_week','boundary_gap'].includes(flag));
  return flags.map(weeklyExplanation).join(text('，',', '));
+}
+const weakSamples=['short_window','concentrated','late_sample'];
+function weeklySample(p){
+ if(alignedWeek(p))return '';
+ return weakSamples.find(key=>p?.reason===key||weeklyFlags(p).includes(key))||'';
+}
+function weeklyObservedTime(p){
+ if(!weeklyTime(p?.firstAt))return '';
+ if(p.samples===1||p.observedSpanMs===null||p.firstAt===p.lastAt)return quotaDateLabel(p.firstAt,true)+text(' · 单次读数',' · Single reading');
+ if(!weeklyTime(p.lastAt)||p.lastAt<p.firstAt)return '';
+ const span=Number.isFinite(p.observedSpanMs)&&p.observedSpanMs>=0?p.observedSpanMs:p.lastAt-p.firstAt;
+ const start=quotaDateLabel(p.firstAt,true),end=quotaDateLabel(p.lastAt,true);
+ const seconds=ms=>':'+String(new Date(ms).getSeconds()).padStart(2,'0');
+ const range=start+seconds(p.firstAt)+' – '+(start.slice(0,10)===end.slice(0,10)?end.slice(11):end)+seconds(p.lastAt);
+ const duration=ms=>ms<60000?+(ms/1000).toFixed(3)+text(' 秒',' s'):ms<3600000?+(ms/60000).toFixed(2)+text(' 分钟',' min'):
+  +(ms/3600000).toFixed(2)+text(' 小时',' h');
+ const paired=Number.isFinite(p.pairedSpanMs)&&p.pairedSpanMs>=0&&p.pairedSpanMs<span?
+  ' · '+text('配对跨度 ','Matched span ')+duration(p.pairedSpanMs):'';
+ return range+' · '+text('读数跨度 ','Reading span ')+duration(span)+paired;
+}
+function weeklyCoverageLabel(p){
+ const v=p?.costCoveragePct;
+ if(!Number.isFinite(v)||v<0||v>100||!(p.spentPct>0))return '';
+ const pct=v>99.9&&v<100?'>99.9':v>0&&v<.1?'<0.1':String(+v.toFixed(1));
+ return text('已配对扣量的计价覆盖率 ','Pricing coverage of matched usage ')+pct+'%';
 }
 function weeklyCoverage(p){
  if(!p?.partialCost||weeklyUnit(p,'costUsd')==null)return '';
- const coverage=Number.isFinite(p.costCoveragePct)?' · '+text('覆盖 ','Coverage ')+Number(p.costCoveragePct.toFixed(1))+'%':'';
- return weeklyExplanation('partial_price')+coverage+' · '+text('低置信','Low confidence');
+ return [weeklyExplanation('partial_price'),weeklyCoverageLabel(p),text('低置信','Low confidence')].filter(Boolean).join(' · ');
 }
 function weeklyPeriodTip(p){
  if(!p)return '';
  const parts=[weeklyDate(p,true)+' · '+weeklyPlanLabel(p)];
- if(Number.isFinite(p.spentPct))parts.push(text('观测消耗 '+Number(p.spentPct.toFixed(2))+' 个百分点','Observed use '+Number(p.spentPct.toFixed(2))+' percentage points'));
+ const span=weeklyObservedTime(p);
+ if(span)parts.push(span);
+ if(Number.isFinite(p.spentPct))parts.push(text('有效扣量 '+Number(p.spentPct.toFixed(6))+' 个百分点','Matched use '+Number(p.spentPct.toFixed(6))+' percentage points'));
  const factor=weeklyFactor(p.multiplier)?' ÷ '+p.multiplier:'';
  for(const [key,raw,name] of [['tokens',p.fullTokens,'Token'],['costUsd',p.fullCostUsd,text('API 参考费','API cost')]]){
   if(!Number.isFinite(raw)||raw<=0)continue;
@@ -454,66 +503,198 @@ function weeklyPeriodTip(p){
  if(coverage)parts.push(coverage);
  if(coverage&&Number.isFinite(p.costSpentPct))parts.push(text('完整报价区间消耗 ','Fully priced usage ')+Number(p.costSpentPct.toFixed(2))+text(' 个百分点',' percentage points'));
  const note=weeklyWarnings(p);
- if(note&&!coverage)parts.push(note);
+ if(note)parts.push(note);
  return parts.join(' · ');
 }
+// The two comparison cards sit immediately below the trend verdict. Keep
+// their hover text short; per-interval formulas remain in the drill-down.
+function weeklyCardTip(p,metric){
+ if(!p)return '';
+ const value=weeklyUnit(p,metric),flags=weeklyFlags(p);
+ const priority=weeklySample(p)||['missing_week','conflict','unknown_multiplier','mixed_plans','insufficient_samples',
+  'partial_week','partial_price','missing_price','boundary_gap','limited_span','gap','jump'].find(k=>flags.includes(k));
+ const amount=value==null?text('暂无估值','No estimate'):'1× Plus · '+weeklyAmount(value,metric)+(metric==='tokens'?' Token':'');
+ const more=alignedWeek(p)?text('展开周内构成查看详情','See weekly breakdown'):text('选中图表点查看详情','Select the chart point for details');
+ return [weeklyDate(p,true),amount,priority&&weeklyExplanation(priority),more].filter(Boolean).join('\n');
+}
 function weeklyConfidence(p){
- const level=['high','medium','low'].includes(p?.confidence)?p.confidence:'none';
+ const level=weeklySample(p)?'low':['high','medium','low'].includes(p?.confidence)?p.confidence:'none';
  const name={high:text('高置信','High'),medium:text('中置信','Medium'),low:text('低置信','Low'),none:text('待估算','Pending')}[level];
  const tip=weeklyWarnings(p)||text('按本机样本覆盖和稳定性评估。','Based on coverage and stability of local samples.');
  return h('span',{className:'pt-weekly-confidence','data-level':level,'data-pt-tip':tip,title:tip},name);
 }
 function weeklyDelta(history,metric){
  const raw=history.comparisons?.[metric]||(history.comparison?.metric===metric?history.comparison:null);
- const current=history.current,previous=history.previous,early=raw?.relation==='early_reset';
+ const aligned=history.mode==='weekly',cycles=history.mode==='reset';
+ const current=history.current,previous=history.previous,early=!aligned&&raw?.relation==='early_reset';
+ const limited=!aligned&&(weeklySample(current)||weeklySample(previous)||weeklySample(raw));
+ if(limited&&(!raw?.reason||weakSamples.includes(raw.reason))){
+  const late=limited==='late_sample';
+  const which=weeklySample(current)?text(late?'本期':'本期为','Current period · '):weeklySample(previous)?text(late?'上期':'上期为','Prior period · '):'';
+  return {label:which+weeklyExplanation(limited)+text('，不参与环比',', excluded from comparison'),
+   direction:'unknown',confidence:'low',early,flags:[limited]};
+ }
  const pct=raw?.changePct;
  const a=weeklyUnit(current,metric),b=weeklyUnit(previous,metric);
  const separation=current?.reset-previous?.reset;
- const possible=a!=null&&b!=null&&Number.isFinite(pct)&&!raw?.reason&&raw?.direction!=='unknown'&&
-   (!raw?.metric||raw.metric===metric)&&separation>0&&separation<14*86400000;
+ const possible=a!=null&&b!=null&&Number.isFinite(pct)&&!raw?.reason&&['stable','increase','decrease'].includes(raw?.direction)&&
+   (!raw?.metric||raw.metric===metric)&&separation>0&&separation<14*86400000&&(!aligned||separation===weeklySpan);
  if(!possible){
-  const reason=raw?.reason||(!current?'no_current':!previous?'no_previous':separation>=14*86400000?'missing_week':!weeklyFactor(current?.multiplier)||!weeklyFactor(previous?.multiplier)?'unknown_multiplier':'no_common_metric');
+  const reason=raw?.reason||(!current?'no_current':!previous?'no_previous':separation>=14*86400000||aligned&&separation!==weeklySpan?'missing_week':!aligned&&(!weeklyFactor(current?.multiplier)||!weeklyFactor(previous?.multiplier))?'unknown_multiplier':'no_common_metric');
   const label=reason==='different_models'?text('模型构成不同，无法直接判断 Token 增减','Different model mixes prevent a direct Token comparison'):weeklyExplanation(reason);
   return {label,direction:'unknown',confidence:'none',early,flags:raw?.flags};
  }
- const direction=['stable','increase','decrease'].includes(raw?.direction)?raw.direction:Math.abs(pct)<=5?'stable':pct>0?'increase':'decrease';
+ const direction=raw.direction;
  const precision=Math.abs(pct)>5&&Math.abs(pct)<5.05||pct!==0&&Math.abs(pct)<.05?6:1;
  const magnitude=(precision===1?Math.abs(pct).toFixed(1):String(Math.abs(pct)))+'%';
  const signed=(pct<0?'−':pct>0?'+':'')+magnitude;
  const zh=direction==='stable'?'基本不变（'+signed+'）':(direction==='increase'?'多了 ':'少了 ')+magnitude;
- const en=direction==='stable'?'Steady vs. '+(early?'prior period':'last week')+' ('+signed+')':
-  magnitude+(direction==='increase'?' more than ':' less than ')+(early?'the prior period':'last week');
- const label=text((early?'本期较上期':'相比上周')+zh+(early?'（提前重置）':''),en+(early?' (early reset)':''));
+ const en=direction==='stable'?'Steady vs. '+(early||cycles?'prior period':'last week')+' ('+signed+')':
+  magnitude+(direction==='increase'?' more than ':' less than ')+(early||cycles?'the prior period':'last week');
+ const label=text((early||cycles?'本期较上期':'相比上周')+zh+(early?'（提前重置）':''),en+(early?' (early reset)':''));
  return {...raw,direction,label,early};
 }
-function weeklyTarget(plan,reference,p,settings){
+function weeklyIncluded(p,metric){
+ if(p?.included===false||p?.excludedReason||weeklySample(p))return false;
+ const eligible=metric==='tokens'?p?.tokenIncluded:p?.costIncluded;
+ return eligible!==false&&weeklyUnit(p,metric)!=null;
+}
+function weeklySinglePart(p,metric){
+ if(!alignedWeek(p)||p.plans?.length>1)return null;
+ const active=p.parts.filter(part=>weeklyIncluded(part,metric));
+ return active.length===1?active[0]:null;
+}
+function weeklyTarget(plan,reference,p,settings,metric){
  if(!p)return null;
- if(p.plan===plan&&weeklyFactor(p.multiplier))return p.multiplier;
- const override=settings?.weeks?.find(w=>w.plan===plan&&w.reset===p.reset);
+ // Per-reset overrides are already reflected in the backend's normalized
+ // parts. A synthetic seven-day endpoint is not an override key.
+ const single=weeklySinglePart(p,metric);
+ if(single?.plan===plan&&weeklyFactor(single.multiplier))return single.multiplier;
+ if(!alignedWeek(p)&&p.plan===plan&&weeklyFactor(p.multiplier))return p.multiplier;
+ const override=!alignedWeek(p)&&settings?.weeks?.find(w=>w.plan===plan&&w.reset===p.reset);
  if(weeklyFactor(override?.multiplier))return override.multiplier;
  if(weeklyFactor(settings?.plans?.[plan]))return settings.plans[plan];
  return weeklyTime(p.firstAt)&&p.firstAt>=Date.UTC(2026,9,30)?reference:null;
 }
-function WeeklyHistoryContent({history,settings={},metric='costUsd',selectedKey,onSelect,onMetric}){
+function weeklyOfficial(p){
+ if(!p||alignedWeek(p))return '';
+ const valid=n=>Number.isFinite(n)&&n>=0&&n<=100;
+ const used=(value,left)=>valid(value)?value:valid(left)?100-left:null;
+ const first=used(p.firstUsedPct,p.firstRemainingPct),last=used(p.lastUsedPct,p.lastRemainingPct);
+ if(first==null||last==null)return '';
+ const percent=n=>Number(n.toFixed(4))+'%';
+ const reading=percent(first)+(p.samples===1||weeklyTime(p.firstAt)&&p.firstAt===p.lastAt?'':' → '+percent(last));
+ const state=p.windowState==='early_reset'?text('提前重置','Early reset'):
+  p.observationState==='partial'?text('仅部分观测','Partial coverage'):'';
+ return [text('官方 7 天额度 · 已用 ','Reported 7-day quota · used ')+reading,state].filter(Boolean).join(' · ');
+}
+function weeklyObservation(p,metric){
+ if(!p)return null;
+ const limited=weeklySample(p),span=weeklyObservedTime(p);
+ const positive=x=>Number.isFinite(x)&&x>0;
+ const count=x=>Number.isSafeInteger(x)&&x>=0?x.toLocaleString(language()):'';
+ const points=x=>+x.toFixed(6);
+ const measure=[],coverage=weeklyCoverageLabel(p),pricing=[];
+ if(count(p.requests))measure.push(text('计入 '+count(p.requests)+' 次请求',count(p.requests)+' matched requests'));
+ if(Number.isFinite(p.spentPct)&&p.spentPct>=0)measure.push(text('有效扣量 '+points(p.spentPct)+' 个百分点',points(p.spentPct)+' percentage points matched'));
+ if(positive(p.unmatchedSpentPct))measure.push(text('另有 '+points(p.unmatchedSpentPct)+' 个百分点未配对',points(p.unmatchedSpentPct)+' percentage points unmatched'));
+ if(positive(p.usedTokens))measure.push(count(p.usedTokens)+' Token');
+ // Preserve the precision of a small USD numerator before extrapolating it.
+ const cost=positive(p.usedCostUsd)&&(!extra.currency||extra.currency==='USD')&&p.usedCostUsd>=.000001?
+  '$'+p.usedCostUsd.toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:6}):weeklyAmount(p.usedCostUsd,'costUsd');
+ if(positive(p.usedCostUsd))measure.push(text('API 参考费 ','API equivalent ')+cost);
+ if(coverage){
+  const detail=Number.isFinite(p.costSpentPct)&&p.costSpentPct>=0?
+   text('（',' (')+points(p.costSpentPct)+' / '+points(p.spentPct)+text(' 个百分点）',' percentage points)'):'';
+  pricing.push(coverage+detail);
+  if(p.pricedRequests<p.requests&&count(p.pricedRequests))pricing.push(text('完整计价 '+count(p.pricedRequests)+' 次请求',count(p.pricedRequests)+' fully priced requests'));
+  pricing.push(text('不代表整周覆盖','Not a measure of weekly coverage'));
+ }
+ const tokens=metric==='tokens',used=tokens?p.usedTokens:p.usedCostUsd,denom=tokens?p.spentPct:p.costSpentPct;
+ const full=tokens?p.fullTokens:p.fullCostUsd,unit=weeklyUnit(p,metric);
+ const raw=tokens?count(used)+' Token':cost;
+ const fullLabel=weeklyAmount(full,metric);
+ const projection=positive(used)&&positive(denom)&&positive(full);
+ const official=weeklyOfficial(p);
+ if(!span&&!measure.length&&!projection&&!limited&&!official)return null;
+ return h('div',{className:'pt-weekly-observation','data-testid':'pt-weekly-observation',
+   'data-sample':limited||'standard','data-confidence':limited?'low':p.confidence||'none'},
+  h('div',{className:'pt-weekly-observation-head'},
+   h('span',{'data-testid':'pt-weekly-observed-time'},text('本机观测','Local readings')+(span?' · '+span:'')),weeklyConfidence(p)),
+  official&&h('p',{'data-testid':'pt-weekly-official'},official),
+  limited&&h('p',{className:'pt-weekly-caution'},weeklyExplanation(limited)+text('，不能代表整周，不参与环比和连线。',' reflects only part of the week. Excluded from comparisons and trend lines.')),
+  !!measure.length&&h('p',{'data-testid':'pt-weekly-measured'},measure.join(' · ')),
+  !!pricing.length&&h('p',{'data-testid':'pt-weekly-pricing'},pricing.join(' · ')),
+  projection&&h('div',{className:'pt-weekly-math','data-testid':'pt-weekly-projection'},
+   h('span',null,h('b',null,text('100% 满额','100% estimate')),raw+' × 100 ÷ '+points(denom)+' ≈ '+fullLabel),
+   unit!=null&&h('span',null,h('b',null,'1× Plus'),fullLabel+' ÷ '+p.multiplier+' ≈ '+weeklyAmount(unit,metric))));
+}
+function weeklyComposition(p,original,metric,onBasis){
+ if(!alignedWeek(p))return null;
+ const parts=p.parts,excluded=parts.filter(part=>!weeklyIncluded(part,metric)).length;
+ const boundary=p.excludedReasons?.includes('boundary_gap');
+ const count=parts.length-excluded;
+ const title=text('周内构成','Weekly breakdown')+' · '+text(count+' 段计入',count+' included')+
+  (excluded?text('，'+excluded+' 段未计入',', '+excluded+' excluded'):'');
+ return h('details',{className:'pt-weekly-composition','data-testid':'pt-weekly-composition'},
+  h('summary',null,title),
+  h('div',{className:'pt-weekly-parts'},
+   h('p',{className:'pt-weekly-note'},text('按当前周重置点每 7 天分组。各段先折成 1 份 Plus，再按有效扣量加权。短时或过度集中的记录可以查看，不代表整周。',
+    'Weeks run back seven days from the current reset. Each interval is normalized to one Plus unit and weighted by matched usage. Brief or concentrated samples remain available for inspection.')),
+   boundary&&h('p',{className:'pt-weekly-note'},weeklyExplanation('boundary_gap')+text('，该段未计入。','. This interval is excluded.')),
+   ...parts.map((part,i)=>{
+    const history=original.find(r=>r.reset===part.reset&&(!part.plan||!r.plan||part.plan===r.plan));
+    const included=weeklyIncluded(part,metric),unit=weeklyUnit(part,metric);
+    const fees=metric==='costUsd',spent=fees?part.costSpentPct:part.spentPct;
+    const ratio=fees&&Number.isFinite(part.spentPct)&&part.spentPct>spent?' / '+Number(part.spentPct.toFixed(4)):'';
+    const amount=Number.isFinite(spent)&&spent>0?Number(spent.toFixed(4))+ratio:'';
+    const weighted=amount?text((fees?'计价扣量 ':'有效扣量 ')+amount+' 个百分点',amount+(fees?' priced':' matched')+' percentage points'):'';
+    const reason=part.excludedReason||weeklySample(part)||(fees&&weeklyIncluded(part,'tokens')?'missing_price':'insufficient_samples');
+    const outcome=included?text('计入','Included')+' · 1× Plus '+weeklyAmount(unit,metric):
+     text('保留记录，不计入','Retained, excluded')+' · '+weeklyExplanation(reason);
+    const observed=weeklyObservedTime(part),stamp=weeklyTime(part.reset)?text('重置点 ','Reset ')+quotaDateLabel(part.reset,true):'';
+    return h('div',{key:i,className:'pt-weekly-part','data-testid':'pt-weekly-part-'+i,'data-included':String(included),
+     'data-reset':String(part.reset),'data-pt-tip':weeklyPeriodTip(part)},
+     h('strong',null,[weeklyDate(part,true),weeklyPlanLabel(part)].join(' · ')),
+     h('span',null,[outcome,weighted,weeklyOfficial(part)].filter(Boolean).join(' · ')),
+     h('small',null,[observed,stamp].filter(Boolean).join(' · '),
+      history&&h('button',{className:'pt-weekly-inspect',type:'button','data-testid':'pt-weekly-inspect-'+i,
+       onClick:()=>onBasis?.('reset',weeklyKey(history))},text('查看原周期','Inspect cycle'))));
+   }),
+   !parts.length&&h('p',{className:'pt-weekly-note'},text('这一周没有可核对的区间。','No recorded intervals for this week.'))));
+}
+function WeeklyHistoryContent({history:source,settings={},metric='costUsd',selectedKey,onSelect,onMetric,basis='weekly',onBasis}){
+ const modes=alignedHistory(source),weekly=modes&&basis!=='reset';
+ const history=weekly?source.weekly:modes?{...source,mode:'reset'}:source;
+ const switcher=modes&&h('div',{className:'pt-weekly-basis',role:'group','aria-label':text('统计方式','Group history by')},
+  h('button',{type:'button','aria-pressed':weekly,'data-testid':'pt-weekly-basis-week',onClick:()=>onBasis?.('weekly')},text('按周','By week')),
+  h('button',{type:'button','aria-pressed':!weekly,'data-testid':'pt-weekly-basis-reset',onClick:()=>onBasis?.('reset')},text('按重置周期','By reset cycle')));
+ if(!history.periods.length)return h(R.Fragment,null,switcher,
+  h('p',{className:'pt-weekly-note'},text('此视图暂无可用记录。','No records for this view.')));
  const periods=history.periods,selected=periods.find(p=>weeklyKey(p)===selectedKey)||history.current||periods[0];
  const pick=weeklyKey(selected),delta=weeklyDelta(history,metric);
  const selectedValue=weeklyUnit(selected,metric),unit=metric==='tokens'?'Token':text('API 参考费','API equivalent')+' ('+(extra.currency||'USD')+')';
  const formatValue=value=>weeklyAmount(value,metric);
  const points=periods.map(p=>({key:weeklyKey(p),start:p.start,end:p.end,value:weeklyUnit(p,metric),label:weeklyDate(p,true),plan:p.plan,
-  estimated:true,flags:weeklyFlags(p),confidence:p.confidence,gap:weeklyFlags(p).includes('missing_week')}));
+  estimated:true,flags:weekly?weeklyFlags(p).filter(f=>!weakSamples.includes(f)):weeklyFlags(p),
+  confidence:weeklySample(p)?'low':p.confidence,gap:weeklyFlags(p).includes('missing_week')}));
  const tab=(name,label)=>h('button',{type:'button','data-testid':'pt-weekly-'+name,'aria-pressed':name===metric,onClick:()=>onMetric?.(name)},label);
  const periodCard=(p,primary)=>{
-  const tag=primary?delta.early?text('本期','This period'):text('本周','This week'):delta.early?text('上期','Last period'):text('上周','Last week');
+  const tag=weekly?(primary?text('本周满额预测','This week · forecast'):text('上周满额预测','Last week · forecast')):
+   primary?(modes||delta.early?text('本期','This period'):text('本周','This week')):
+    modes||delta.early?text('上期','Last period'):text('上周','Last week');
   const value=weeklyUnit(p,metric);
-  const hint=weeklyPeriodTip(p)||weeklyExplanation(primary?'no_current':'no_previous');
+  const hint=weeklyCardTip(p,metric)||weeklyExplanation(primary?'no_current':'no_previous');
   const coverage=metric==='costUsd'?weeklyCoverage(p):'';
-  return h('div',{className:'pt-weekly-period','data-current':String(primary),'data-testid':primary?'pt-weekly-current':'pt-weekly-previous',title:hint,'data-pt-tip':hint},
+  return h('div',{className:'pt-weekly-period','data-current':String(primary),'data-testid':primary?'pt-weekly-current':'pt-weekly-previous',
+   title:hint,'data-pt-tip':hint,'data-pt-tip-place':'bottom'},
    h('span',null,tag+' · 1× Plus'),h('strong',null,value==null?text('暂无估值','No estimate'):formatValue(value)),
    h('small',null,p?weeklyDate(p)+' · '+weeklyPlanLabel(p):weeklyExplanation(primary?'no_current':history.comparisons?.[metric]?.reason==='missing_week'?'missing_week':'no_previous')),
+   weeklySample(p)&&h('small',{className:'pt-weekly-caution'},weeklyExplanation(weeklySample(p))+' · '+text('低置信','Low confidence')),
    coverage&&h('small',{'data-testid':primary?'pt-weekly-current-coverage':'pt-weekly-previous-coverage'},coverage));
  };
  const conversion=([plan,key,amount,standard])=>{
-  const multiple=weeklyTarget(plan,standard,selected,settings);
+  const multiple=weeklyTarget(plan,standard,selected,settings,metric);
   const value=weeklyFactor(multiple)&&selectedValue!=null?multiple*selectedValue:null;
   const formula=value!=null?formatValue(selectedValue)+' × '+multiple:!multiple?text('未设倍率','No multiplier'):text('单位估值不足','No unit estimate');
   const tip=plan+' · '+formula+(value==null?'':' = '+formatValue(value));
@@ -528,31 +709,42 @@ function WeeklyHistoryContent({history,settings={},metric='costUsd',selectedKey,
    h('span',{'data-label':'Plus Token'},weeklyAmount(weeklyUnit(p,'tokens'),'tokens')),
    h('span',{'data-label':text('Plus 参考费','Plus cost')},weeklyAmount(weeklyUnit(p,'costUsd'),'costUsd')),weeklyConfidence(p));
  };
- const reason=selectedValue==null?(!weeklyFactor(selected?.multiplier)?weeklyExplanation('unknown_multiplier'):
+ const reason=selectedValue==null?(!weekly&&!weeklyFactor(selected?.multiplier)?weeklyExplanation('unknown_multiplier'):
   weeklyWarnings(selected)||weeklyExplanation(metric==='tokens'?'insufficient_samples':'missing_price')):metric==='costUsd'?weeklyCoverage(selected)||weeklyWarnings(selected):weeklyWarnings(selected);
  const risk=weeklyFlags(delta).filter(f=>['different_models','different_speed','cache_change'].includes(f)).map(weeklyExplanation).join(text('，',', '));
- return h(R.Fragment,null,
+ const cause=['partial_week','boundary_gap','partial_price','missing_price','gap','limited_span','scan_boundary','jump','sparse'].find(f=>weeklyFlags(delta).includes(f));
+ const low=weekly&&delta.confidence==='low'&&delta.direction!=='unknown'?
+  text('低置信估算 · ','Low-confidence estimate · ')+weeklyExplanation(cause||'limited_span'):'';
+ const split=weekly&&selectedValue!=null&&!weeklySinglePart(selected,metric)&&selected?.parts?.length>1;
+ return h(R.Fragment,null,switcher,
   h('div',{className:'pt-weekly-summary'},
    h('div',{className:'pt-weekly-result'},
     h('strong',{className:'pt-weekly-change','data-direction':delta.direction,'data-confidence':delta.confidence,'data-testid':'pt-weekly-comparison',
      'aria-live':'polite'},delta.label),weeklyConfidence(delta)),
    h('div',{className:'pt-weekly-tabs',role:'group','aria-label':text('比较指标','Compare by')},tab('costUsd',text('API 参考费','API cost')),tab('tokens','Token'))),
   h('div',{className:'pt-weekly-pair'},periodCard(history.current,true),periodCard(history.previous,false)),
-  risk&&h('p',{className:'pt-weekly-note'},risk+text('，可能影响估算。',' may affect estimates.')),
-  h('h4',{className:'pt-weekly-chart-title'},text('每 1 份 Plus · 满额预测','Estimated capacity per Plus unit')+' · '+unit),
+  (low||risk)&&h('p',{className:'pt-weekly-note'+(low?' pt-weekly-caution':''),'data-testid':'pt-weekly-confidence-note'},
+   [low,risk&&risk+text('，可能影响估算。',' may affect estimates.')].filter(Boolean).join(' · ')),
+  h('h4',{className:'pt-weekly-chart-title'},text('每 1 份 Plus · 满额预测','Estimated capacity per Plus unit')+' · '+unit,
+   points.some(p=>p.value!=null&&weeklySample(p))&&h('span',{className:'pt-weekly-legend','data-testid':'pt-weekly-legend'},
+    points.some(p=>p.value!=null&&weeklySample(p)==='late_sample')?
+     text('短时、集中或缺少周期前段读数的样本，不连线、不参与环比','Brief, concentrated or late samples are excluded from trends and comparisons'):
+     text('短时或集中样本，不连线、不参与环比','Short or concentrated samples excluded from trends and comparisons'))),
   h(QuotaUnitChart,{points,selectedKey:pick,onSelect,unit,formatValue}),
   h('div',{className:'pt-weekly-equivalents'},
    h('div',{className:'pt-weekly-selection','data-testid':'pt-weekly-selected','data-reset':String(selected?.reset??'')},
-    h('span',null,text('按所选周期换算','Selected cycle')+' · '+weeklyDate(selected,true)),
+    h('span',null,(split?text('按通用倍率换算','Using plan multipliers'):weekly?text('按所选周换算','Selected week'):text('按所选周期换算','Selected cycle'))+' · '+weeklyDate(selected,true)),
     h('strong',null,'1× Plus = '+formatValue(selectedValue))),
-   reason&&h('p',{className:'pt-weekly-note'},reason),
+   reason&&(!weeklySample(selected)||selectedValue==null||selected?.partialCost)&&h('p',{className:'pt-weekly-note'},reason),
+   weekly?weeklyComposition(selected,source.periods,metric,onBasis):weeklyObservation(selected,metric),
    h('div',{className:'pt-weekly-pro-grid'},...weeklyPlans.map(conversion))),
   h('details',{className:'pt-weekly-ledger','data-testid':'pt-weekly-ledger'},
    h('summary',null,text('各期明细 · Plus 等效满额','Cycle details · Plus equivalents')+' ('+periods.length+')'),
    h('div',{className:'pt-weekly-rows'},
     h('div',{className:'pt-weekly-row pt-weekly-columns'},h('span',null,text('日期与套餐','Cycle and plan')),h('span',null,'Plus Token'),
      h('span',null,text('Plus 参考费','Plus cost')),h('span',null,text('置信度','Confidence'))),...periods.map(row))),
-  h('p',{className:'pt-weekly-note'},text('本机估算。每期先推算 100% 满额，再除以该期倍率。变化在 ±5% 内视为基本不变。API 参考费不代表账单，倍率为可修改的参考假设。',
+  h('p',{className:'pt-weekly-note'},weekly?text('按周重置点对齐，每 7 天比较一次满额预测。变化在 ±5% 内视为基本不变。API 参考费为本机估算，倍率可调。','Full-capacity forecasts use seven-day intervals aligned to the current reset. Changes within ±5% are steady. API costs are local estimates. Multipliers can be adjusted.'):
+   text('本机估算。每期先推算 100% 满额，再除以该期倍率。变化在 ±5% 内视为基本不变。API 参考费不代表账单，倍率为可修改的参考假设。',
    'Local estimates divide each projected 100% capacity by its plan multiplier. Changes within ±5% are steady. API costs are estimates, not charges. Multipliers are adjustable assumptions.')));
 }
 function weeklyOverrides(settings){
@@ -570,6 +762,12 @@ function weeklyDraft(settings,periods,pick){
  const options=periods.filter(p=>weeklyPlans.some(([plan])=>plan===p.plan)&&weeklyTime(p.reset)&&!weeklyFlags(p).some(f=>f==='mixed_plans'||f==='conflict'));
  const key=weeklyKey(options.find(p=>weeklyKey(p)===pick)||options[0]);
  return {plans,weeks,options,key};
+}
+function weeklyOriginKey(history,selectedWeek,selectedReset){
+ const week=history.weekly.periods.find(p=>weeklyKey(p)===selectedWeek)||history.weekly.current;
+ const origins=history.periods.filter(p=>week?.parts?.some(part=>part.reset===p.reset&&part.plan===p.plan));
+ const chosen=origins.find(p=>weeklyKey(p)===selectedReset)||origins[0]||history.current;
+ return weeklyKey(chosen);
 }
 function weeklySavePayload(draft){
  function read(value){
@@ -604,7 +802,7 @@ function WeeklyHistorySettings({draft,edit,save,cancel,busy,error}){
    field(plan+' ('+amount+')','factor-'+code,draft.plans[plan],text('参考 ','Reference ')+standard+'×',
     v=>edit({...draft,plans:{...draft.plans,[plan]:v}})))),
   current&&h('div',{className:'pt-weekly-override'},
-   h('label',{className:'pt-weekly-field'},h('span',null,text('指定周期','Choose cycle')),
+   h('label',{className:'pt-weekly-field'},h('span',null,text('指定重置周期','Choose reset cycle')),
     h('select',{'data-testid':'pt-weekly-period-select',disabled:busy,value:draft.key,onChange:e=>edit({...draft,key:e.target.value})},
      ...draft.options.map(p=>h('option',{key:weeklyKey(p),value:weeklyKey(p)},weeklyDate(p,true)+' · '+p.plan)))),
    field(text('仅此期倍率','Only this cycle'),'period-factor',draft.weeks[weekId]??'',text('沿用套餐','Use plan'),
@@ -639,21 +837,49 @@ function weeklyResponse(base,reply,now){
   seen.add(weeklyKey(p));
  }
  if(history.current&&history.current.reset!==base.groups[0].weekly.reset)return null;
- return {history,settings:weeklyOverrides(reply.historySettings),asOf:reply.asOf,ticket:reply.snapshotId,scopeId:reply.historyScopeId};
+ if(history.weekly!=null){
+  const head=base.groups[0].weekly.reset;
+  if(!alignedHistory(history)||history.weekly.periods.length>256)throw Error('history');
+  if(history.weekly.current&&history.weekly.current.reset!==head)return null;
+  const weeks=new Set();
+  for(const p of history.weekly.periods){
+   if(!alignedWeek(p)||!weeklyTime(p.reset)||p.reset!==p.end||p.end-p.start!==weeklySpan||
+      p.reset>head||(head-p.reset)%weeklySpan!==0||weeks.has(p.reset)||
+      p.parts.some(part=>!part||!weeklyTime(part.reset)))throw Error('history');
+   weeks.add(p.reset);
+  }
+ }
+ const observed=weeklyTime(history.observedThrough)&&history.observedThrough<=now?history.observedThrough:reply.asOf;
+ return {history,settings:weeklyOverrides(reply.historySettings),asOf:observed,ticket:reply.snapshotId,scopeId:reply.historyScopeId};
 }
+// The same quota ticket may survive many page mounts and auto-refreshes.
+let quotaReadSequence=Date.now()*100;
+const quotaReadId=()=>'q-'+(++quotaReadSequence);
 function WeeklyHistoryPanel({base,ready,manual,now,refresh}){
- const [state,update]=R.useState({status:'loading'}),[metric,choose]=R.useState('costUsd'),[selectedKey,select]=R.useState('');
+ const [state,update]=R.useState({status:'loading'}),[metric,choose]=R.useState('costUsd');
+ const [basis,setBasis]=R.useState('weekly'),[weekKey,selectWeek]=R.useState(''),[resetKey,selectReset]=R.useState('');
  const [draft,setDraft]=R.useState(null),[error,setError]=R.useState(''),[busy,saving]=R.useState(false);
  const [retry,reload]=R.useReducer(n=>n+1,0);
  const sequence=R.useRef(0),last=R.useRef(null),lock=R.useRef(false),pendingRead=R.useRef(null);
  const history=state.snapshot?.history,settings=state.snapshot?.settings;
+ const weekly=basis==='weekly'&&alignedHistory(history);
+ const switchBasis=(next,inspect)=>{
+  if(next==='reset'&&inspect&&history?.periods.some(p=>weeklyKey(p)===inspect))selectReset(inspect);
+  setBasis(next);
+ };
+ const toggleSettings=()=>{
+  if(draft)return edit(null);
+  // Never pass synthetic week endpoints to the per-reset multiplier editor.
+  const pick=weekly?weeklyOriginKey(history,weekKey,resetKey):resetKey||weeklyKey(history.current);
+  edit(weeklyDraft(settings,history.periods,pick));
+ };
  const fresh=manual+'-'+retry,turn=quotaTicket(base);
  R.useLayoutEffect(()=>()=>{
   sequence.current++;last.current=null;
   // A scope change unmounts this instance. Never cancel the write channel.
   const pending=pendingRead.current;pendingRead.current=null;
   if(pending){
-   const cancel={history:true,snapshotId:pending.snapshotId,cancel:true};
+   const cancel={history:true,snapshotId:pending.snapshotId,requestId:pending.requestId,cancel:true};
    if(pending.historyScopeId)cancel.historyScopeId=pending.historyScopeId;
    invoke('quotaOverview',cancel).catch(()=>{});
   }
@@ -663,7 +889,7 @@ function WeeklyHistoryPanel({base,ready,manual,now,refresh}){
   const prior=last.current;
   if(pendingRead.current){if(prior)prior.fresh=fresh;return}
   if(prior&&prior.fresh===fresh&&(draft||now-prior.at<300000))return;
-  const request={history:true,snapshotId:turn};
+  const request={history:true,snapshotId:turn,requestId:quotaReadId()};
   if(base.historyScopeId)request.historyScopeId=base.historyScopeId;
   if(prior)request.refresh=true;
   const id=++sequence.current;
@@ -707,7 +933,8 @@ function WeeklyHistoryPanel({base,ready,manual,now,refresh}){
   status==='error'?text('暂时无法读取历史记录。','Could not read history.'):
   status==='empty'?text('暂无可比较的周记录。','No weekly records yet.'):
   history?text('正在更新历史估算…','Updating history…'):text('正在读取本机周记录…','Reading local weekly records…');
- return h('section',{className:'pt-card pt-weekly-history','data-testid':'pt-quota-weekly-history','data-state':status,'aria-busy':status==='loading'||busy},
+ return h('section',{className:'pt-card pt-weekly-history','data-testid':'pt-quota-weekly-history','data-state':status,
+  'data-basis':weekly?'weekly':'reset','aria-busy':status==='loading'||busy},
   h('header',{className:'pt-weekly-head'},
    h('h3',null,text('历史周额度估算','Weekly quota estimates')),
    !!history&&h('div',{className:'pt-weekly-tools'},
@@ -715,12 +942,15 @@ function WeeklyHistoryPanel({base,ready,manual,now,refresh}){
     h('button',{className:'pt-weekly-refresh',type:'button','data-testid':'pt-weekly-refresh',title:refreshText,'aria-label':refreshText,
      'data-pt-tip':refreshText,disabled:busy||!ready||status==='loading'||!!draft,onClick:()=>reload()},ico('refresh',14)),
     h('button',{className:'pt-weekly-settings',type:'button','data-testid':'pt-weekly-settings','aria-expanded':!!draft,disabled:busy,
-     onClick:()=>edit(draft?null:weeklyDraft(settings,history.periods,selectedKey||weeklyKey(history.current)))},text('折算设置','Conversion settings')))),
+     onClick:toggleSettings},text('折算设置','Conversion settings')))),
+  history?.headStatus==='conflict'&&h('p',{className:'pt-weekly-note','data-testid':'pt-weekly-head-warning'},
+   text('新读数与已核实的周期冲突，历史估算仍采用上次确认的读数。','New readings conflict with the verified cycle. History uses the last confirmed reading.')),
   draft&&history&&h(WeeklyHistorySettings,{draft,edit,save,cancel:()=>edit(null),busy:busy||!ready||status==='loading',error}),
   status!=='ready'&&h('p',{className:'pt-weekly-message',role:'status'},label,
    (status==='error'||status==='changed')&&h('button',{type:'button',className:'pt-weekly-retry','data-testid':'pt-weekly-retry',
     onClick:()=>{edit(null);if(status==='changed')refresh();else reload()}},text('重试','Retry'))),
-  !!history?.periods.length&&h(WeeklyHistoryContent,{history,settings,metric,selectedKey,onSelect:select,onMetric:choose}));
+  !!history?.periods.length&&h(WeeklyHistoryContent,{history,settings,metric,basis:weekly?'weekly':'reset',onBasis:switchBasis,
+   selectedKey:weekly?weekKey:resetKey,onSelect:weekly?selectWeek:selectReset,onMetric:choose}));
 }
 // Isolate rendering faults from the live quota card above the history section.
 const WeeklyHistoryBoundary=typeof R.Component==='function'?class extends R.Component{
@@ -743,6 +973,7 @@ function QuotaDashboard(){
  const [manual,renewHistory]=R.useReducer(n=>n+1,0);
  const retried=R.useRef(false);
  const revision=R.useRef(0);
+ const pendingFee=R.useRef(null);
  const payload=state.error||state.busy||state.data===retired?null:(state.data??null);
  const clock=Math.max(now,Date.now());
  const refresh=()=>{revision.current++;retried.current=false;setOpen('');retire(state.data);advance(Date.now());renewHistory();state.refresh()};
@@ -753,7 +984,11 @@ function QuotaDashboard(){
  },[state.refresh,state.data]);
  R.useLayoutEffect(()=>{
   const current=++revision.current;
-  return()=>{if(revision.current===current)revision.current++};
+  return()=>{
+   if(revision.current===current)revision.current++;
+   const running=pendingFee.current;pendingFee.current=null;
+   if(running)invoke('quotaOverview',{...running,cancel:true}).catch(()=>{});
+  };
  },[payload]);
  R.useEffect(()=>{
   let alive=true;
@@ -766,7 +1001,9 @@ function QuotaDashboard(){
   const ticket=quotaTicket(payload),version=revision.current;
   const finish=(metrics,value=payload)=>storeFull({forData:payload,value,metrics});
   if(ticket===''){finish('error');return}
-  invoke('quotaOverview',ticket?{enrich:true,snapshotId:ticket}:{enrich:true}).then(value=>{
+  const request=ticket?{enrich:true,snapshotId:ticket,requestId:quotaReadId()}:{enrich:true};
+  if(ticket)pendingFee.current=request;
+  invoke('quotaOverview',request).then(value=>{
    if(!alive||revision.current!==version)return;
    const merged=quotaWithEstimates(payload,value,Date.now());
    if(merged!==payload&&!quotaWindows(merged,Date.now()).some(g=>g.windows.some(w=>w.period.estimateReason==='pending'))){
@@ -777,8 +1014,15 @@ function QuotaDashboard(){
    if(!second&&value&&quotaTicket(value)!==''){
     retried.current=true;setOpen('');retire(payload);state.refresh();
    }else finish(value?'changed':'error');
-  }).catch(()=>{if(alive&&revision.current===version)finish('error')});
-  return()=>{alive=false};
+  }).catch(()=>{if(alive&&revision.current===version)finish('error')})
+   .finally(()=>{if(pendingFee.current===request)pendingFee.current=null});
+  return()=>{
+   alive=false;
+   if(pendingFee.current===request){
+    pendingFee.current=null;
+    invoke('quotaOverview',{...request,cancel:true}).catch(()=>{});
+   }
+  };
  },[payload,state.refresh]);
  const settled=full?.forData===payload?full:null;
  const data=settled?settled.value:payload;

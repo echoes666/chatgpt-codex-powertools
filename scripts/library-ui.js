@@ -471,8 +471,12 @@ function quotaUnitPlot(points,width,lang,formatAxis,isToken=false,measuredAxis=0
   const at=Number.isFinite(p.start)?p.start:p.end;
   if(!Number.isFinite(at)||!Number.isFinite(+new Date(at)))continue;
   const key=String(p.key),valid=Number.isFinite(p.value)&&p.value>=0;
+  const flags=Array.isArray(p.flags)?p.flags:[];
+  // Only the displayed period's flags matter. An aligned week can include
+  // an excluded late reading in its breakdown and still have a valid total.
+  const sample=valid?['short_window','concentrated','late_sample'].find(flag=>flags.includes(flag)):undefined;
   seen.add(key);
-  rows.push({key,at,valid,value:valid?p.value:null,label:p.label,gap:!!p.gap||!!p.flags?.includes('missing_week')});
+  rows.push({key,at,valid,value:valid?p.value:null,label:p.label,sample,gap:!!p.gap||flags.includes('missing_week')});
  }
  rows.sort((a,b)=>a.at-b.at);
  const values=rows.filter(p=>p.valid).map(p=>p.value);
@@ -517,7 +521,10 @@ function quotaUnitPlot(points,width,lang,formatAxis,isToken=false,measuredAxis=0
  rows.forEach((p,i)=>{
   const prev=rows[i-1],d=new Date(p.at);
   const gap=!!prev&&(p.gap||p.at-prev.at>1.45*7*day);
-  p.continuous=!!prev&&prev.valid&&p.valid&&!gap;
+  // Keep the original estimate and spacing. Evidence flags alone isolate a
+  // point from its neighbours and suppress both adjacent comparisons.
+  p.gap=gap;
+  p.continuous=!!prev&&prev.valid&&p.valid&&!gap&&!prev.sample&&!p.sample;
   if(prev)slot+=gap?2:1;
   p.slot=slot;
   p.date=(showYear?two(d.getFullYear()%100)+'/':'')+two(d.getMonth()+1)+'/'+two(d.getDate());
@@ -588,6 +595,9 @@ function QuotaUnitChart({points,selectedKey,onSelect,unit,formatValue}){
  const missing=text('数据不足','Insufficient data');
  const showName=p=>p.label||p.date;
  const showValue=p=>p.valid?amounts.get(p.key):missing;
+ const sampleNote=p=>p.sample==='short_window'?text('短时样本 · 不参与环比','Short sample · comparison excluded'):
+  p.sample==='concentrated'?text('样本集中 · 不参与环比','Concentrated sample · comparison excluded'):
+  p.sample==='late_sample'?text('缺少周期前段读数 · 不参与环比','Missing early readings · comparison excluded'):'';
  const show=p=>inspect({key:p.key,offset:scroll.current?.scrollLeft||0});
  const clear=()=>inspect(null);
  const pick=p=>{ensure(p.x);onSelect(p.key)};
@@ -610,11 +620,12 @@ function QuotaUnitChart({points,selectedKey,onSelect,unit,formatValue}){
   const prev=rows[rows.indexOf(p)-1];
   const delta=p.continuous&&prev.value>0?(p.value/prev.value-1)*100:null;
   const change=Number.isFinite(delta)?(Math.abs(delta)<.05?0:delta).toFixed(1):null;
-  const trend=change>0?'up':change<0?'down':'flat';
+  const caution=sampleNote(p)||(prev?.sample&&!p.gap?text('上期样本有限 · 不参与环比','Limited prior sample · comparison excluded'):'');
+  const trend=caution?'unknown':change>0?'up':change<0?'down':'flat';
   const size=Math.max(1,Math.min(216,width-12)),x=axis+p.x-peek.offset;
   const left=Math.max(6,Math.min(width-size-6,x-size/2));
   const style={width:size,left,...(p.y>height/2?{bottom:height-p.y+12}:{top:p.y+12})};
-  const detail=change!==null?text('较上一周期 ','vs. prior period ')+(change>0?'+':'')+change+'%':
+  const detail=caution?caution:change!==null?text('较上一周期 ','vs. prior period ')+(change>0?'+':'')+change+'%':
    text('暂无相邻周期对比','No prior-period comparison');
   return h('div',{className:'pt-unit-tooltip','data-testid':'pt-unit-tooltip',role:'tooltip',style},
    h('div',{className:'pt-unit-tip-date'},showName(p)),
@@ -630,24 +641,27 @@ function QuotaUnitChart({points,selectedKey,onSelect,unit,formatValue}){
  });
  const marks=rows.map(p=>{
   const marked=p===selected||p===hover;
+  const sampleClass=p.sample?' is-short-sample':'';
   return h('g',{key:'mark-'+p.key},
    p.tick&&h('text',{className:'pt-unit-axis',x:p.x,y:height-7,textAnchor:'middle'},p.date),
-   marked&&h('circle',{className:'pt-unit-halo',cx:p.x,cy:p.y,r:9}),
-   p.valid?h('circle',{className:'pt-unit-dot'+(p===selected?' is-selected':'')+(p===hover?' is-hovered':''),
-    'data-testid':'pt-unit-point','data-key':p.key,cx:p.x,cy:p.y,r:marked?5:3.6,fill:color,strokeWidth:1.6}):
+   marked&&h('circle',{className:'pt-unit-halo'+sampleClass,cx:p.x,cy:p.y,r:p.sample?11:9}),
+   p.valid?h('circle',{className:'pt-unit-dot'+sampleClass+(p===selected?' is-selected':'')+(p===hover?' is-hovered':''),
+    'data-testid':'pt-unit-point','data-key':p.key,'data-sample':p.sample,cx:p.x,cy:p.y,
+    r:p.sample?(marked?6.3:5.3):marked?5:3.6,fill:p.sample?'var(--card)':color,strokeWidth:p.sample?2.3:1.6}):
     h('line',{className:'pt-unit-gap',x1:p.x-4,x2:p.x+4,y1:base,y2:base,strokeWidth:2.5,strokeLinecap:'round'}));
  });
  const hits=rows.map((p,i)=>{
   const left=i?(rows[i-1].x+p.x)/2:0,right=i+1<rows.length?(p.x+rows[i+1].x)/2:plot;
   return h('rect',{key:'hit-'+p.key,role:'button',tabIndex:p===selected?0:-1,'aria-pressed':p===selected,
-   'aria-label':showName(p)+' · '+showValue(p),'data-testid':'pt-unit-hit','data-key':p.key,'data-valid':String(p.valid),
+   'aria-label':showName(p)+' · '+showValue(p)+(p.sample?' · '+sampleNote(p):''),'data-testid':'pt-unit-hit',
+   'data-key':p.key,'data-valid':String(p.valid),'data-sample':p.sample,
    className:'pt-unit-hit',x:left,y:1,width:right-left,height:height-2,fill:'transparent',
    onPointerEnter:e=>{if(e.pointerType!=='touch')show(p)},onPointerLeave:clear,
    onFocus:()=>show(p),onBlur:clear,onClick:()=>pick(p),onKeyDown:e=>navigate(e,i)});
  });
  return h('div',props,
   h('div',{className:'pt-unit-note'},text('按周期起始日','Period start')+
-   (rows.length===1?' · '+text('仅 1 个周期','One period'):rows.some((p,i)=>i&&!p.continuous)?' · '+text('缺少数据的周期不连线','Gaps indicate missing data'):'')),
+   (rows.length===1?' · '+text('仅 1 个周期','One period'):rows.some(p=>!p.valid||p.gap)?' · '+text('缺少数据的周期不连线','Gaps indicate missing data'):'')),
   h('div',{className:'pt-unit-stage'},
    h('svg',{className:'pt-unit-y-axis',width:axis,height,'aria-hidden':true},
     ...ticks.map((t,i)=>h('text',{className:'pt-unit-axis',key:'axis-'+i,x:axis-9,y:t.y+4,textAnchor:'end'},t.label))),

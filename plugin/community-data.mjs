@@ -6,10 +6,11 @@ import {createInterface} from 'node:readline';
 import {createHash} from 'node:crypto';
 import {pathToFileURL} from 'node:url';
 import {mergeDevices} from './devices.mjs';
+import {currentScope} from './conversations.mjs';
 import {displayProject} from './project-labels.mjs';
 import {freemem} from 'node:os';
 const anon=id=>'chat-'+createHash('sha256').update(id||'').digest('hex').slice(0,12);
-const pick=(o,k,def)=>typeof o[k]==='boolean'?o[k]:def;
+const knownModel=/^gpt-(6\.3-astra|6\.2-astra|6\.2-sol|6\.1-terra|6\.1-sol|6-astra|6-sol|6-luna|5\.6-luna)$/;
 function span(preset,days){
  if(preset==='weeklyQuota')return 9;
  if(preset==='month')return 6;
@@ -20,47 +21,61 @@ function span(preset,days){
  n=Math.max(n,[1,2,7,30].includes(days)?days:1);
  return n>30?5:n>7?4:n>1?3:1;
 }
-export function packageData(o={},progress=()=>{},fromIndex=null){
+export function packageData(o={},progress=()=>{},fromIndex=null,prior=null){
  const now=Date.now();let selected='';
  if(/^[a-f0-9]{64}$/.test(o.key||''))try{selected=catalog('view:'+o.key,now).files[0].id}catch{}
- let target=o.eventPage?span('today',o.days):o.preset==='current'&&selected?0:span(o.preset,1);
+ const target=o.eventPage?span('today',o.days):o.preset==='current'&&selected?0:span(o.preset,1);
  const set=fromIndex||loadSet({range:target,key:o.key,refresh:o.refresh===true,mask:o.mask!==false},now,progress);
  const rows=[],errors=[],catalogue=new Set(),errorsSeen=new Set();
  let skip=0,estimated=0,sessionCount=0;
- const touched=new Set(),unpriced=new Set();
+ const estimate=o.estimate!==false;
  const safeSources=['','app','cli','acp','t3'];
  const windowDays=[1,2,7,30].includes(o.days)?o.days:1;
  const limit=new Date(now);limit.setHours(0,0,0,0);limit.setDate(limit.getDate()-windowDays+1);
  const priority=!!o.eventPage,active=(!priority&&o.preset==='current')||o.active;
- const aliases=new Map();
- for(const [index,origin] of set.origins){
-  const label=displayProject(origin,o.mask);
-  aliases.set(index,{id:anon(origin.thread),label,current:origin.thread===selected});
- }
+ const cutoff=+limit,aliases=new Map();
+ // Reuse only verified local rows. Device merging sorts and renumbers its own
+ // rows in place, so never pass it references held for an earlier response.
+ const previous=o.devices===true?null:prior;
+ let cursor=0;
  for(const r of set.items){
-  const entry=aliases.get(r.chat);if(!entry)continue;
-  if(active&&!entry.current||priority&&r.at<+limit||o.cli===false&&r.source===2||o.children===false&&r.source===3)continue;
+  if(priority&&r.at<cutoff||o.cli===false&&r.source===2||o.children===false&&r.source===3)continue;
+  let entry=aliases.get(r.chat);
+  if(!entry){
+   const origin=set.origins.get(r.chat);if(!origin||active&&origin.thread!==selected)continue;
+   entry={id:anon(origin.thread),label:displayProject(origin,o.mask),used:false};
+   aliases.set(r.chat,entry);
+  }
   const source=safeSources[r.source]||'app';
   if(r.kind!=='usage'){
    const key=r.chat+'-'+r.at+'-'+r.kind;
    if(!errorsSeen.has(key))errors.push([r.at,entry.label,r.kind==='retry'?'流式连接中断 · 重试':'请求错误',entry.id,r.model,source]);
    errorsSeen.add(key);continue
   }
-  if(![r.input,r.cached,r.output].every(Number.isSafeInteger)||r.input<r.cached){skip++;continue}
-  touched.add(r.chat);catalogue.add(r.model);
+  if(!Number.isSafeInteger(r.input)||!Number.isSafeInteger(r.cached)||!Number.isSafeInteger(r.output)||r.input<r.cached){skip++;continue}
+  if(!entry.used){entry.used=true;sessionCount++}
+  catalogue.add(r.model);
   if(r.estimate&&r.ms)estimated++;
-  const ms=r.estimate&&!pick(o,'estimate',true)?0:r.ms||0;
-  const recognized=/^gpt-(6\.3-astra|6\.2-astra|6\.2-sol|6\.1-terra|6\.1-sol|6-astra|6-sol|6-luna|5\.6-luna)$/.test(r.model);
-  if(!recognized)unpriced.add(r.model);
-  rows.push([r.at,r.model,entry.label,r.input-r.cached,r.cached,r.output,r.think||0,ms,entry.id,rows.length+1,r.write||0,!!r.fast,source,r.ttft||null,r.estimate, r.requested||'']);
+  const ms=r.estimate&&!estimate?0:r.ms||0;
+  const old=previous?.[cursor];
+  if(old&&old[0]===r.at&&old.length===16&&old[1]===r.model&&old[2]===entry.label&&old[3]===r.input-r.cached&&old[4]===r.cached&&
+     old[5]===r.output&&old[6]===(r.think||0)&&old[7]===ms&&old[8]===entry.id&&old[10]===(r.write||0)&&old[11]===!!r.fast&&
+     old[12]===source&&old[13]===(r.ttft||null)&&old[14]===r.estimate&&old[15]===(r.requested||'')){
+   rows.push(old);cursor++;
+  }else rows.push([r.at,r.model,entry.label,r.input-r.cached,r.cached,r.output,r.think||0,ms,entry.id,0,r.write||0,!!r.fast,source,r.ttft||null,r.estimate,r.requested||'']);
  }
  const catalogRows=[...catalogue].sort().map(model=>({model,efforts:[]}));
- // Number from oldest to newest, so prepending a new request does not change all existing keys.
- for(let i=0;i<rows.length;i++)rows[i][9]=rows.length-i;
+ const unpriced=catalogRows.reduce((n,row)=>n+!knownModel.test(row.model),0);
+ // Give changed positions a new array. The previous version is immutable.
+ for(let i=0;i<rows.length;i++){
+  if(rows[i][9]===rows.length-i)continue;
+  if(rows[i][9])rows[i]=rows[i].slice();
+  rows[i][9]=rows.length-i;
+ }
  return {type:'data',rows,errors,catalog:catalogRows,prices:{},days:windowDays,miss:set.broken+set.missing+skip,empty:set.empty,
   rangeId:set.range,eventPage:!!o.eventPage,
   cycle:set.range===9?{start:set.from,resetAt:set.resetAt}:undefined,
-  current:selected?anon(selected):null,estimated,sessions:touched.size,unpriced:unpriced.size,from:priority?Math.max(set.from,+limit):set.from,asOf:Math.min(set.now||now,set.to??Infinity),preset:o.preset||'today',
+  current:selected?anon(selected):null,estimated,sessions:sessionCount,unpriced,from:priority?Math.max(set.from,+limit):set.from,asOf:Math.min(set.now||now,set.to??Infinity),preset:o.preset||'today',
   onCurrent:!!active,unknownThread:!!active&&!selected};
 }
 // Only reuse the part that is bit-for-bit equal and was acknowledged by this view.
@@ -70,6 +85,7 @@ export function diffRows(rows,base,baseVersion,version){
  let reused=0;
  outer:while(reused<Math.min(rows.length,base.rows.length)){
   const a=rows[rows.length-1-reused],b=base.rows[base.rows.length-1-reused];
+  if(a===b){reused++;continue}
   if(a.length!==b.length)break;
   for(let i=0;i<a.length;i++)if(a[i]!==b[i])break outer;
   reused++;
@@ -96,23 +112,61 @@ export function diffRows(rows,base,baseVersion,version){
 }
 if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href){
  const rl=createInterface({input:process.stdin,crlfDelay:Infinity});
- let base=null,seq=0,lastSnapshot=0,lastSize=0;
+ // An overview and its events can have very different date bounds. Keep
+ // one short-lived version of each, never an unbounded per-range cache.
+ const versions=[null,null],ttl=30000,maxRows=100000;
+ let seq=0,lastSnapshot=0,lastSize=0,pending=null,compression=null;
+ function drop(slot){
+  if(versions[slot])clearTimeout(versions[slot].timer);
+  versions[slot]=null;
+ }
+ function reset(){
+  drop(0);drop(1);pending=null;
+ }
+ function expire(scope,mask){
+  const now=Date.now();
+  for(let i=0;i<2;i++){
+   const entry=versions[i];
+   if(entry&&(!scope||entry.scope!==scope||entry.mask!==mask||now<entry.at||now-entry.at>=ttl))drop(i);
+  }
+  if(pending&&pending.scope!==scope)pending=null;
+ }
+ function retain(slot,version,rows,scope,mask){
+  drop(slot);
+  if(!scope||rows.length>maxRows){drop(1-slot);return}
+  if(rows.length+(versions[1-slot]?.rows.length||0)>maxRows)drop(1-slot);
+  const timer=setTimeout(()=>drop(slot),ttl);timer.unref();
+  versions[slot]={version,rows,scope,mask,at:Date.now(),timer};
+ }
+ // Compression is optional. Leave a quiet interval for the next tab request
+ // and never take a snapshot in the middle of a fastSet owner check.
+ function scheduleMemory(){
+  if(!pending)return;
+  compression=setTimeout(()=>{
+   const job=pending;pending=null;
+   try{
+    const z=freeze();if(z)process.stdout.write('@memory:'+z+'\n');
+    lastSnapshot=Date.now();lastSize=job.size;
+   }catch{/* A failed optimization cannot invalidate the displayed data. */}
+  },300);
+  compression.unref();
+ }
  for await(const line of rl){
+  clearTimeout(compression);
   if(line==='quit')break;
-  if(line.startsWith('@memory:')){adopt(line.slice(8));continue}
+  if(line.startsWith('@memory:')){reset();adopt(line.slice(8));continue}
   try{
    if(line.length>2500)throw Error('too long');
    const args=JSON.parse(line.replace(/^\uFEFF/,''));
    args.mask=args.mask!==false;
    const range=args.eventPage?span('today',args.days):args.preset==='current'?0:span(args.preset,1);
    if(args.warmOnly===true){
-    // Warm only the numeric index. No view payload, titles, network share or
-    // provider is read. A real query will revalidate scope and every file.
+    // No labels or presentation rows are needed during preloading.
+    reset();
     try{
      if(range!==0&&range!==5&&freemem()>=1536*1024*1024){
-      const set=await fastSet({range});
-      const z=freeze();if(z)process.stdout.write('@memory:'+z+'\n');
-      lastSnapshot=Date.now();lastSize=set.items.length;
+      const set=await fastSet({range,warmOnly:true});
+      pending={scope:set.scope,size:set.itemCount??set.items.length};
      }
     }catch{}finally{process.stdout.write('@warm\n')}
     continue;
@@ -124,21 +178,28 @@ if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href){
     if(range!==0||err.message!=='NO_THREAD')throw err;
     data={items:[],origins:new Map(),missing:0,broken:0,empty:0,from:0};
    }
-   if(base&&(base.scope!==data.scope||base.mask!==args.mask))base=null;
-   const reply=mergeDevices(packageData(args,()=>{},data),process.env.PT_LOCAL_DATA,args);
+   expire(data.scope,args.mask);
+   const slot=args.eventPage?1:0;
+   const base=args.incremental&&args.baseVersion?versions.find(v=>v?.version===args.baseVersion):null;
+   const prior=base&&base===versions[slot]?base.rows:null;
+   const reply=mergeDevices(packageData(args,undefined,data,prior),process.env.PT_LOCAL_DATA,args);
+   if(args.devices===true&&data.scope&&currentScope()!==data.scope)throw Error('MULTI_SCOPE');
    if(args.incremental){
     const patch=diffRows(reply.rows,base,args.baseVersion,++seq);
-    base=reply.rows.length<=100000?{version:seq,rows:reply.rows,scope:data.scope,mask:args.mask}:null;
+    retain(slot,seq,reply.rows,data.scope,args.mask);
     Object.assign(reply,patch);
+    // This is a future handshake hint, never approval to display an old page.
+    if(versions[1-slot])reply.retainedVersion=versions[1-slot].version;
    }
    process.stdout.write(JSON.stringify(reply)+'\n');
-   // A snapshot only accelerates reopening. Don't block a second selection
-   // behind compression on every change to a currently active conversation.
    if(args.keepMemory&&range!==0&&data.scanned>0&&
      (Date.now()-lastSnapshot>20000||data.items.length>lastSize*1.25)){
-    const z=freeze();if(z)process.stdout.write('@memory:'+z+'\n');
-    lastSnapshot=Date.now();lastSize=data.items.length;
+    pending={scope:data.scope,size:data.items.length};
    }
-  }catch(err){process.stdout.write(JSON.stringify({type:'error',reason:err.message==='MULTI_SCOPE'?'检测到多个独立档案，已停止汇总。':err.message==='NO_WEEK'?'尚无有效的本次周期记录。有新的用量记录后请刷新。':'暂时未读到可用的本地记录。'})+'\n')}
+  }catch(err){
+   reset();
+   process.stdout.write(JSON.stringify({type:'error',reason:err.message==='MULTI_SCOPE'?'检测到多个独立档案，已停止汇总。':err.message==='NO_WEEK'?'尚无有效的本次周期记录。有新的用量记录后请刷新。':'暂时未读到可用的本地记录。'})+'\n');
+  }finally{scheduleMemory()}
  }
+ clearTimeout(compression);reset();
 }

@@ -1,6 +1,7 @@
 // Local PowerTools analytics. Design and time bins adapted from Agy Powertools 2.20.29
 // lib/dashboard.mjs, lib/native-panels.js. MIT: see LICENSE.powertools.txt.
 import {dbFor,approvedFile,catalog,queryStarts,readFileEvents,rowsFrom,getSamples} from './meter.mjs';
+import {openDb,currentScope} from './conversations.mjs';
 import {createInterface} from 'node:readline';
 import {localLabels,projectOrigin,displayProject} from './project-labels.mjs';
 import {openSync,closeSync,fstatSync,readSync} from 'node:fs';
@@ -15,12 +16,29 @@ const bound=(x,max,def=0)=>Number.isInteger(x)&&x>=0&&x<=max?x:def;
 const src=r=>r.source==='vscode'||r.source==='appServer'?1:r.source==='cli'||r.source==='exec'?2:/thread_spawn|subagent/.test(r.source||'')?3:4;
 export {filesFor,src};
 const WEEK=10080*60000;
+let previous,cacheOwner='';
+function resetCache(scope=''){
+ cache.clear();previous=undefined;cacheOwner=scope;
+}
+function withIndex(read){
+ let connection;
+ try{connection=openDb(true)}catch(e){resetCache();throw e}
+ const {db,scope}=connection;
+ try{
+  if(scope!==cacheOwner)resetCache(scope);
+  return read(scope?db:null,scope);
+ }finally{db.close()}
+}
+const inRange='creator_account_id IS NOT NULL AND creator_user_id IS NOT NULL AND (updated_at_ms>=? OR created_at_ms>=?) AND (created_at_ms<=? OR created_at_ms IS NULL)';
 // Only the reset boundary is needed. Never expose a plan, balance or remaining percentage.
 // Codex can place a weekly bucket in either slot. A calendar week is not a substitute.
 export function currentWeek(now=Date.now()){
- const candidates=filesFor(9,'',now,now-WEEK,now)
-  .filter(f=>f.source==='appServer'||f.source==='vscode'||f.source==='cli'||f.source==='exec').slice(0,24);
- let at=-1,resetAt=0;
+ return withIndex(db=>weekFromIndex(db,now));
+}
+function weekFromIndex(db,now){
+ if(!db)throw Error('NO_WEEK');
+ const candidates=db.prepare("SELECT rollout_path FROM threads WHERE "+inRange+" AND source COLLATE BINARY IN ('appServer','vscode','cli','exec') ORDER BY updated_at_ms DESC LIMIT 24").all(now-WEEK,now-WEEK,now);
+ let at=-1,resetAt=0,chunk;
  for(const f of candidates){
   let fd;
   try{
@@ -28,8 +46,8 @@ export function currentWeek(now=Date.now()){
    if(!file||file.endsWith('.zst'))continue;
    fd=openSync(file,'r');
    const size=fstatSync(fd).size,base=Math.max(0,size-524288);
-   const chunk=Buffer.allocUnsafe(size-base);
-   const n=readSync(fd,chunk,0,chunk.length,base);
+   if(!chunk||chunk.length<size-base)chunk=Buffer.allocUnsafe(size-base);
+   const n=readSync(fd,chunk,0,size-base,base);
    if(!n)continue;
    const bytes=chunk.subarray(0,n);
    let end=bytes.lastIndexOf(10);
@@ -84,28 +102,34 @@ export function period(range,now,options={}){
  return {from:+start,to:now};
 }
 function filesFor(range,key,now,from,to){
- if(range===0){
-  if(!/^[a-f0-9]{64}$/.test(key||''))throw Error('NO_THREAD');
-  const visible=catalog('view:'+key,now).files;
-  const local=dbFor('state_5');if(!local)throw Error('NO_INDEX');
-  try{
-   const project=local.prepare("SELECT cwd FROM threads WHERE id=?");
-   return visible.map(row=>({...row,cwd:project.get(row.id)?.cwd}));
-  }finally{local.close()}
- }
- const db=dbFor('state_5');if(!db)throw Error('NO_INDEX');
- try{
-  if(db.prepare("SELECT 1 FROM threads WHERE creator_account_id IS NOT NULL AND creator_user_id IS NOT NULL GROUP BY creator_account_id,creator_user_id LIMIT 1 OFFSET 1").get())throw Error('MULTI_SCOPE');
-  return db.prepare("SELECT id,rollout_path,source,model,tokens_used,cwd FROM threads WHERE creator_account_id IS NOT NULL AND creator_user_id IS NOT NULL AND (updated_at_ms>=? OR created_at_ms>=?) AND (created_at_ms<=? OR created_at_ms IS NULL) ORDER BY updated_at_ms DESC").all(from,from,to);
- }finally{db.close()}
+ return withIndex(db=>listFiles(db,range,key,now,from,to));
 }
-let previous;
+function listFiles(db,range,key,now,from,to){
+ if(range===0){
+  if(!db||!/^[a-f0-9]{64}$/.test(key||''))throw Error('NO_THREAD');
+  const visible=catalog('view:'+key,now).files;
+  const project=db.prepare("SELECT cwd FROM threads WHERE id=?");
+  return visible.map(row=>({...row,cwd:project.get(row.id)?.cwd}));
+ }
+ return db?db.prepare("SELECT id,rollout_path,source,model,tokens_used,cwd FROM threads WHERE "+inRange+" ORDER BY updated_at_ms DESC").all(from,from,to):[];
+}
+function directory(range,key,now,options,reuse){
+ const fixed=range===9?null:period(range,now,options);
+ return withIndex((db,scope)=>{
+  const span=fixed||weekFromIndex(db,now);
+  if(reuse&&scope&&previous&&previous.range===range&&previous.key===key&&previous.from===span.from&&
+     (range!==10||previous.to===span.to)&&now>=previous.now&&now-previous.now<60000)return {hit:previous};
+  return {...span,files:listFiles(db,range,key,now,span.from,span.to)};
+ });
+}
+export function dirForRange(range,key,now=Date.now(),options={}){
+ return directory(range,key,now,options,false);
+}
 export function loadSet(opt,now=Date.now(),progress=()=>{}){
  const range=bound(opt.range,10,1),key=range===0?opt.key:'';
- const {from,to,resetAt}=period(range,now,opt);
- if(opt.mask!==false&&!opt.refresh&&previous&&previous.range===range&&previous.key===key&&previous.from===from&&
-    (range!==10||previous.to===to)&&now-previous.now<60000)return previous;
- const files=filesFor(range,key,now,from,to),seen=new Set(),items=[],origins=new Map();
+ const {from,to,resetAt,files,hit}=directory(range,key,now,opt,opt.mask!==false&&!opt.refresh);
+ if(hit)return hit;
+ const owner=cacheOwner,seen=new Set(),items=[],origins=new Map();
  const labels=localLabels(files.map(f=>f.cwd),opt.mask);
  let missing=0,empty=0,broken=0,scanned=0,log,latest=0;
  try{log=dbFor('logs_2')}catch{}
@@ -129,10 +153,15 @@ export function loadSet(opt,now=Date.now(),progress=()=>{}){
    }catch{missing++}
   }
  }finally{log?.close()}
+ if(owner){
+  try{
+   if(owner!==cacheOwner||currentScope()!==owner)throw Error('MULTI_SCOPE');
+  }catch(e){resetCache();throw e}
+ }
  items.sort((a,b)=>b.at-a.at);
  if(cache.size>700){for(const f of cache.keys()){if(cache.size<=500)break;cache.delete(f)}}
  const result={range,key,now,from,to,resetAt,missing,broken,empty,items,origins};
- if(opt.mask!==false)previous=result;
+ if(owner&&opt.mask!==false)previous=result;
  return result;
 }
 const make=()=>({n:0,total:0,input:0,cached:0,output:0,reason:0,measured:0,estimates:0,ms:0,out:0,peak:null,errors:0,retries:0,unclassified:false});
