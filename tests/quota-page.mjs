@@ -11,6 +11,7 @@ const home=fs.mkdtempSync(join(process.cwd(),'quota-synthetic-'));
 process.env.CODEX_HOME=home;
 delete process.env.CODEX_THREAD_ID;
 const {quotaOverview}=await import(pathToFileURL(join(pkg,'quota-page.mjs')));
+const {weeklyHistory,compareWeeklyHistory}=await import(pathToFileURL(join(pkg,'indicators.mjs')));
 const empty={plan:null,asOf:null,groups:[{label:'Codex',weekly:null,short:null}]};
 assert.deepEqual(await quotaOverview(),empty);
 const db=new DatabaseSync(join(home,'state_5.sqlite'));
@@ -32,14 +33,26 @@ const use=(at,id,model='gpt-6.2-sol')=>JSON.stringify({type:'token_usage_record'
 const write=(path,lines)=>fs.writeFileSync(path,lines.join('\n')+'\n');
 // Exercise the same quota functions shipped to the view, without a browser or account.
 const workspace=fs.readFileSync(join(pkg,'PowerTools','workspace.js'),'utf8');
+const money=runInNewContext(fs.readFileSync(join(pkg,'PowerTools','amounts.js'),'utf8')+'\n;globalThis.__ptMoney',{}, {timeout:1000});
 const source=workspace.includes('// SUITE_MODULES')?fs.readFileSync(new URL('../scripts/quota-ui.js',import.meta.url),'utf8'):workspace;
+const library=workspace.includes('// SUITE_MODULES')?fs.readFileSync(new URL('../scripts/library-ui.js',import.meta.url),'utf8'):workspace;
 const lo=source.indexOf('function quotaDateLabel('),hi=source.indexOf('function QuotaDashboard()',lo);
 assert.ok(lo>=0&&hi>lo,'quota UI not found');
-const ui=runInNewContext('(()=>{'+source.slice(lo,hi)+';return {quotaWeeklyPace,quotaSparkline,quotaSeries,QuotaBurnCard,QuotaPeriod}})()',{
- text:zh=>zh,t:s=>s,language:()=>'zh-CN',ico:()=>null,rt:{icons:{}},R:{Fragment:'fragment',useRef:()=>({current:null})},
- settings:{tokenUnit:'exact'},extra:{},__ptMoney:{formatCurrency:n=>String(n)},
- h:(tag,props,...children)=>({tag,props,children})
-},{timeout:1000});
+const plotStart=library.indexOf('function quotaUnitPlot('),chartStart=library.indexOf('function QuotaUnitChart(',plotStart);
+const chartEnd=library.indexOf('\n}',chartStart);
+assert.ok(plotStart>=0&&chartStart>plotStart&&chartEnd>chartStart,'weekly plot not found');
+function quotaUi(lang='zh-CN',tokenUnit='exact'){
+ // Mount the original chart with the actual props built by the history card.
+ // The mock supplies only initial hook state. No browser or layout is required.
+ return runInNewContext('(()=>{'+library.slice(plotStart,chartEnd+2)+'\n'+source.slice(lo,hi)+
+  ';return {quotaWeeklyPace,quotaSparkline,quotaSeries,QuotaBurnCard,QuotaPeriod,quotaWithEstimates,needsQuotaDetails,WeeklyHistoryContent,QuotaUnitChart}})()',{
+  text:(zh,en)=>lang==='en'?en:zh,t:s=>s,language:()=>lang,ico:()=>null,rt:{icons:{}},
+  R:{Fragment:'fragment',useRef:()=>({current:null}),useMemo:f=>f(),useId:()=>'test-axis',useLayoutEffect:()=>{},useState:v=>[v,()=>{}]},
+  settings:{tokenUnit},extra:{},__ptMoney:money,
+  h:(tag,props,...children)=>({tag,props,children})
+ },{timeout:1000});
+}
+const ui=quotaUi();
 const day=86400000;
 const pace=(remaining,observed,clock=observed)=>ui.quotaWeeklyPace({remaining,mins:10080,reset},start+observed,start+clock);
 const later=pace(70,day,3*day);
@@ -76,6 +89,520 @@ assert.doesNotMatch(JSON.stringify(expired),/≈|70\.0%/);
 assert.match(JSON.stringify(expired),/待更新/);
 assert.equal(lookup(shown(start+3*day,99.9),'agy-quota-pace-tick'),undefined);
 assert.match(pace(60,6.5*day).lines.join('|'),/最后一天剩余 60%/);
+const closeTo=(actual,expected)=>{
+ assert.ok(Number.isFinite(actual)&&Math.abs(actual-expected)<1e-10,'unexpected amount '+actual+' instead of '+expected);
+};
+function noSegment(period){
+ for(const key of ['segmentEstimateTokens','segmentEstimateUsd','segmentStart','segmentEnd','segmentRequests','segmentUsedPercent'])
+  assert.equal(period[key],null,key+' must not be inferred');
+}
+function noProjection(period){
+ assert.equal(period.estimateTokens,null);assert.equal(period.estimateUsd,null);noSegment(period);
+}
+function noLedger(period){
+ noProjection(period);
+ for(const field of ['tokens','costUsd','observedTokens','pricedUsd'])assert.equal(period[field],null,field+' must be unknown');
+}
+function partialLedger(period,tokens,cost){
+ assert.equal(period.estimateReason,'incomplete');assert.equal(period.partialUsage,true);
+ assert.equal(period.tokens,null);assert.equal(period.costUsd,null);noProjection(period);
+ assert.equal(period.observedTokens,tokens);closeTo(period.pricedUsd,cost);
+}
+async function usageCases(scope){
+ const fee=.00205;
+ const priced=[use(now-6000,'first'),use(now-5000,'second'),use(now-4000,'third')];
+ const observation=(used=20,at=now)=>quota(at,{plan_type:'pro_max',primary:bucket(300,shortReset,77),secondary:bucket(10080,reset,used)});
+ const read=async (lines,options={})=>{
+  write(file,lines);
+  const fast=await quotaOverview();
+  assert.equal(fast.plan,'Pro Max');assert.equal(fast.groups.length,1);assert.equal(fast.groups[0].short,null);
+  assert.equal(fast.groups[0].weekly.estimateReason,'pending');noLedger(fast.groups[0].weekly);
+  assert.equal(typeof fast.snapshotId,'string');assert.equal(fast.snapshotId.length,24);
+  const detail=await quotaOverview({...options,enrich:true,snapshotId:fast.snapshotId});
+  assert.equal(detail.snapshotId,fast.snapshotId);assert.equal(detail.plan,'Pro Max');
+  assert.equal(detail.groups.length,1);assert.equal(detail.groups[0].short,null);
+  assert.doesNotMatch(JSON.stringify(detail),/PRIVATE|SENSITIVE|rollout|credit|thread_id|account_id|user_id|used_percent|unpriced-model/);
+  return detail.groups[0].weekly;
+ };
+ // These two cases returned two dashes in the earlier component even though
+ // the measured token count and its full known cost were already available.
+ const fewer=await read([...priced.slice(0,2),observation()]);
+ assert.equal(fewer.estimateReason,'too_few');noProjection(fewer);
+ assert.equal(fewer.tokens,2200);assert.equal(fewer.observedTokens,2200);
+ closeTo(fewer.costUsd,2*fee);closeTo(fewer.pricedUsd,2*fee);
+ assert.equal(fewer.requests,2);assert.equal(fewer.pricedRequests,2);
+ assert.equal(fewer.partialUsage,false);assert.equal(fewer.partialPrice,false);
+ const late=await read([...priced,observation(),use(now+50,'late')]);
+ assert.equal(late.estimateReason,'after_snapshot');noProjection(late);
+ assert.equal(late.tokens,4400);assert.equal(late.observedTokens,4400);closeTo(late.costUsd,4*fee);
+ const equal=await read([...priced,observation(20,now-4000)]);
+ assert.equal(equal.estimateReason,'ok');assert.equal(equal.tokens,3300);
+ assert.equal(equal.estimateTokens,16500);closeTo(equal.estimateUsd,15*fee);
+ const full=await read([...priced,priced[1],observation()]);
+ assert.equal(full.estimateReason,'ok');assert.equal(full.requests,3);assert.equal(full.pricedRequests,3);
+ assert.equal(full.tokens,3300);assert.equal(full.observedTokens,3300);closeTo(full.costUsd,3*fee);
+ assert.equal(full.estimateTokens,16500);closeTo(full.estimateUsd,15*fee);
+ const foreign=use(now-8000,'foreign-request').replace('"thread_id":"aa"','"thread_id":"not-aa"');
+ const scoped=await read([foreign,...priced,observation()]);
+ assert.equal(scoped.requests,3);assert.equal(scoped.tokens,3300);closeTo(scoped.costUsd,3*fee);
+ assert.equal(scoped.estimateTokens,16500,'foreign usage cannot enter either numerator');
+ const conflict=await read([...priced,use(now-6000,'first','unpriced-model'),observation()]);
+ assert.equal(conflict.estimateReason,'incomplete');assert.equal(conflict.partialUsage,true);
+ assert.equal(conflict.observedTokens,3300);assert.equal(conflict.tokens,null);noProjection(conflict);
+ const below=await read([...priced,observation(.9999)]);
+ assert.equal(below.estimateReason,'below_threshold');noProjection(below);
+ assert.equal(below.tokens,3300);closeTo(below.costUsd,3*fee);
+ const threshold=await read([...priced,observation(1)]);
+ assert.equal(threshold.estimateReason,'ok');assert.equal(threshold.estimateTokens,330000);
+ closeTo(threshold.estimateUsd,300*fee);
+ const unstable=await read([...priced,observation(22,now-1000),observation(20)]);
+ assert.equal(unstable.estimateReason,'unstable');noProjection(unstable);
+ assert.equal(unstable.tokens,3300);closeTo(unstable.costUsd,3*fee);
+ // One unpriced row must not stop later priced requests from contributing.
+ const missingPrice=use(now-7000,'unpriced','unpriced-model');
+ const mixed=await read([missingPrice,...priced,observation()]);
+ assert.equal(mixed.estimateReason,'unpriced');assert.equal(mixed.partialPrice,true);
+ assert.equal(mixed.partialUsage,false);assert.equal(mixed.tokens,4400);assert.equal(mixed.observedTokens,4400);
+ assert.equal(mixed.requests,4);assert.equal(mixed.pricedRequests,3);closeTo(mixed.pricedUsd,3*fee);
+ assert.equal(mixed.costUsd,null);assert.equal(mixed.estimateUsd,null);assert.equal(mixed.estimateTokens,22000);
+ const unpriced=await read([missingPrice,use(now-6000,'m2','unpriced-model'),use(now-5000,'m3','unpriced-model'),observation()]);
+ assert.equal(unpriced.pricedRequests,0);assert.equal(unpriced.requests,3);assert.equal(unpriced.partialPrice,true);
+ assert.equal(unpriced.pricedUsd,null);assert.equal(unpriced.costUsd,null);assert.equal(unpriced.estimateUsd,null);
+ assert.equal(unpriced.tokens,3300);assert.equal(unpriced.estimateTokens,16500);
+ const none=await read([observation()]);assert.equal(none.estimateReason,'no_usage');noLedger(none);
+ write(file,[...priced,observation()]);
+ fs.appendFileSync(file,use(now+1,'unfinished').slice(0,-10));
+ const cut=(await quotaOverview({enrich:true})).groups[0].weekly;
+ partialLedger(cut,3300,3*fee);
+ // A restored complete line is included once; no stale partial state remains.
+ const repaired=await read([...priced,observation(),use(now+1,'unfinished')]);
+ assert.equal(repaired.tokens,4400);assert.equal(repaired.partialUsage,false);assert.equal(repaired.requests,4);
+ const prepared={scope,from:start,to:now,missing:0,broken:0,
+  items:priced.map((_,i)=>({kind:'usage',at:now-6000+1000*i,model:'gpt-6.2-sol',total:1100,input:1000,cached:500,output:100}))};
+ const indexed=await read([observation()],{set:prepared});
+ assert.equal(indexed.tokens,full.tokens);closeTo(indexed.costUsd,full.costUsd);
+ for(const bad of [{scope:'another-account'},{range:0},{from:start+1},{to:now-1},{items:null},{missing:-1},{broken:null}]){
+  const rejected=await read([observation()],{set:{...prepared,...bad}});
+  noLedger(rejected);assert.equal(rejected.estimateReason,'incomplete');
+ }
+ for(const partial of [{missing:1},{broken:1}]){
+  const partialResult=await read([observation()],{set:{...prepared,...partial}});
+  partialLedger(partialResult,3300,3*fee);
+ }
+ const zeroUsage=await read([observation()],{set:{...prepared,items:[
+  {kind:'usage',at:now-500,total:0,model:'gpt-6.2-sol',input:0,cached:0,output:0}
+ ]}});
+ assert.equal(zeroUsage.requests,0);assert.equal(zeroUsage.estimateReason,'no_usage');noLedger(zeroUsage);
+ const duplicate={...prepared.items[0],responseId:'mirror-id'};
+ const conflicting=await read([observation()],{set:{...prepared,items:[duplicate,{...duplicate,total:2200,input:2100}]}});
+ partialLedger(conflicting,1100,fee);assert.equal(conflicting.requests,1);
+ // Identical timestamps cannot authorize a reply from a different history.
+ write(file,[...priced,observation(20)]);
+ const prior=await quotaOverview();
+ write(file,[...priced,observation(25)]);
+ const changed=await quotaOverview({enrich:true,snapshotId:prior.snapshotId});
+ assert.notEqual(changed.snapshotId,prior.snapshotId);assert.equal(changed.asOf,prior.asOf);
+ assert.equal(changed.groups[0].weekly.remaining,75);noLedger(changed.groups[0].weekly);
+ assert.equal(changed.groups[0].weekly.estimateReason,'pending');
+ const fresh=await quotaOverview({enrich:true,snapshotId:changed.snapshotId});
+ assert.equal(fresh.groups[0].weekly.estimateTokens,13200);
+ assert.equal(ui.needsQuotaDetails(changed,now),true);
+ const merged=ui.quotaWithEstimates(changed,fresh,now);
+ assert.equal(merged.groups[0].weekly.tokens,3300);
+ assert.equal(merged.groups[0].weekly.pricedUsd,fresh.groups[0].weekly.pricedUsd);
+ assert.equal(ui.needsQuotaDetails(merged,now),false);
+ assert.equal(ui.quotaWithEstimates(prior,fresh,now),prior,'different snapshot must not alter visible values');
+ const wrongHistory=structuredClone(fresh);
+ wrongHistory.groups[0].weekly.points[0].at--;
+ assert.equal(ui.quotaWithEstimates(changed,wrongHistory,now),changed,'history change hidden by equal balance');
+ assert.equal(ui.quotaWithEstimates(changed,{...fresh,plan:'Pro'},now),changed);
+ assert.equal(ui.quotaWithEstimates(changed,fresh,reset),changed,'expired window must not accept delayed detail');
+ write(file,[...priced,observation(8,now-2000),observation(25)]);
+ const replacement=await quotaOverview({enrich:true,snapshotId:fresh.snapshotId});
+ assert.notEqual(replacement.snapshotId,fresh.snapshotId,'old series changed without moving its last point');
+ assert.equal(replacement.asOf,fresh.asOf);assert.equal(replacement.groups[0].weekly.remaining,75);
+ noLedger(replacement.groups[0].weekly);
+ // A small recovery cannot support a whole-cycle estimate. A subsequent
+ // fully priced, uninterrupted segment may independently support one.
+ const times=[now-12000,now-10500,now-9000,now-5000,now];
+ const used=[12,11,12,13,15];
+ const segmentRows=[use(times[2],'anchor'),use(now-8000,'segment-a'),use(now-3500,'segment-b'),use(now,'end-inclusive')];
+ const sequence=(values=used,items=segmentRows)=>[
+  ...values.map((n,i)=>observation(n,times[i])),...items
+ ].sort((a,b)=>JSON.parse(a).timestamp.localeCompare(JSON.parse(b).timestamp));
+ const segment=await read(sequence());
+ assert.equal(segment.estimateReason,'stable_segment');
+ assert.equal(segment.estimateTokens,null);assert.equal(segment.estimateUsd,null);
+ assert.equal(segment.tokens,4400);assert.equal(segment.requests,4);closeTo(segment.costUsd,4*fee);
+ assert.equal(segment.segmentStart,times[2]);assert.equal(segment.segmentEnd,times[4]);
+ assert.equal(segment.segmentRequests,3,'anchor excluded; last timestamp included');
+ closeTo(segment.segmentUsedPercent,3);closeTo(segment.segmentEstimateTokens,110000);
+ closeTo(segment.segmentEstimateUsd,.205);
+ for(const rows of [
+  sequence([30,10,30,31,33]),                 // a reset-sized recovery
+  sequence([18,10,11,14,16]),                 // has not yet recovered to 18
+  sequence([12,11,12,12.3,12.9]),             // insufficient segment consumption
+  sequence(used,segmentRows.slice(0,3)),        // only two post-anchor requests
+  sequence(used,[...segmentRows,use(now+1,'after-end')]),
+  sequence(used,[...segmentRows,missingPrice]),
+  sequence(used,[...segmentRows,use(now-11000,'before-recovery','unpriced-model')])
+ ]){
+  const blocked=await read(rows);
+  noProjection(blocked);
+  assert.notEqual(blocked.estimateReason,'stable_segment');
+  assert.ok(blocked.observedTokens>0);
+ }
+ write(file,sequence());
+ fs.appendFileSync(file,use(now+1,'broken-segment').slice(0,-10));
+ partialLedger((await quotaOverview({enrich:true})).groups[0].weekly,4400,4*fee);
+ // Missing, unused subagent placeholders must not displace the one real
+ // ledger from the read budget. A capped period still cannot be projected.
+ write(file,[...priced,observation()]);
+ db.prepare("WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<1537) INSERT INTO threads SELECT 'pad-'||i,'one','local',?||i||'.jsonl','subagent','gpt-6.2-sol',?,?+i,0,0,'demo' FROM seq")
+  .run(join(sessions,'rollout-2000-01-01T00-00-00-pad-'),start,now);
+ try{
+  partialLedger((await quotaOverview({enrich:true})).groups[0].weekly,3300,3*fee);
+ }finally{db.prepare("DELETE FROM threads WHERE id LIKE 'pad-%'").run()}
+ return {fewer,late,full,below,unstable,mixed,unpriced,none,cut,segment};
+}
+// Inspect the same quota period component used by the packaged dashboard.
+// Flatten visible children only; tooltip text cannot substitute for a number.
+const visibleText=node=>typeof node==='string'||typeof node==='number'?String(node):
+ (Array.isArray(node)?node:node?.children||[]).map(visibleText).join('');
+function checkBreakdown(cases){
+ const inspect=(period,options={})=>{
+  const view=ui.QuotaPeriod({period,weekly:true,index:0,now,groupLabel:'demo',open:'',setOpen(){},
+   attributable:true,metrics:'ready',...options});
+  const part=id=>lookup(view,'pt-quota-'+id+'-weekly-0');
+  const panel=part('breakdown'),mode=part('mode');
+  assert.ok(panel,'weekly metrics must be rendered');
+  return {panel,mode,state:panel.props['data-state'],basis:panel.props['data-basis'],
+   title:visibleText(mode),tokens:visibleText(part('estimate-tokens')),usd:visibleText(part('estimate-cost'))};
+ };
+ function amount(value,mode,tokens,usd){
+  assert.equal(value.title,mode);
+  assert.ok(value.tokens.replaceAll(',','').includes(String(tokens)),value.tokens+' missing '+tokens);
+  assert.equal(value.usd,'≈'+money.formatCurrency(usd,'USD',{}));
+ }
+ for(const [period,tokens,usd] of [[cases.fewer,2200,.0041],[cases.late,4400,.0082],
+       [cases.below,3300,.00615],[cases.unstable,3300,.00615]]){
+  const result=inspect(period);
+  assert.equal(result.state,'usage');assert.equal(result.basis,'usage');
+  amount(result,'本周已用',tokens,usd);
+  assert.doesNotMatch(result.tokens,/≈|满额估算/);
+ }
+ for(const [period,basis,tokens,usd,spent,cost] of [
+  [cases.full,'full',16500,.03075,3300,.00615],
+  [cases.segment,'segment',110000,cases.segment.segmentEstimateUsd,4400,.0082]
+ ]){
+  let showUsage;
+  const render=()=>inspect(period,{showUsage,toggleUsage:next=>{showUsage=next}});
+  const projected=render();
+  assert.equal(projected.state,'estimate');assert.equal(projected.basis,basis);
+  amount(projected,'满额估算',tokens,usd);
+  assert.equal(projected.mode.tag,'button');
+  if(basis==='segment')assert.match(JSON.stringify(projected.panel),/按稳定区间推算/);
+  projected.mode.props.onClick({stopPropagation(){}});
+  assert.equal(showUsage,true);
+  const observed=render();assert.equal(observed.basis,'usage');assert.equal(observed.state,'usage');
+  amount(observed,'本周已用',spent,cost);
+  observed.mode.props.onClick({stopPropagation(){}});
+  assert.equal(showUsage,false);assert.equal(render().basis,basis);
+ }
+ const mixed=inspect(cases.mixed);
+ assert.equal(mixed.state,'usage');assert.equal(mixed.basis,'usage');
+ assert.ok(mixed.tokens.replaceAll(',','').includes('4400'));assert.equal(mixed.usd,'部分 ≈$0.0062');
+ assert.match(mixed.usd,/部分/);assert.match(JSON.stringify(mixed.panel),/已计价 3\/4/);
+ const tokenOnly=inspect(cases.mixed,{showUsage:false});
+ assert.equal(tokenOnly.basis,'full');assert.match(tokenOnly.tokens,/≈22,000/);
+ assert.equal(tokenOnly.usd,'缺少报价','a known subtotal must not be rendered as a projected price');
+ const incomplete=inspect(cases.cut);
+ assert.equal(incomplete.state,'usage');assert.equal(incomplete.basis,'usage');
+ assert.ok(incomplete.tokens.replaceAll(',','').includes('3300'));assert.equal(incomplete.usd,'部分 ≈$0.0062');
+ assert.match(incomplete.usd,/部分/);assert.match(incomplete.tokens,/部分/);
+ const unpriced=inspect(cases.unpriced);
+ assert.equal(unpriced.usd,'缺少报价');assert.equal(unpriced.basis,'usage');
+ assert.doesNotMatch(unpriced.usd,/\d/,'all missing prices are not $0');
+ const none=inspect(cases.none);
+ assert.equal(none.state,'empty');assert.doesNotMatch(none.tokens+none.usd,/\d/);
+ const tiny=inspect({...cases.fewer,costUsd:.000001,pricedUsd:.000001});
+ assert.equal(tiny.usd,'<$0.0001');
+ const falseZero=inspect({...cases.none,observedTokens:0,pricedUsd:0,estimateTokens:0,estimateUsd:0});
+ assert.equal(falseZero.state,'empty');assert.doesNotMatch(falseZero.usd+falseZero.tokens,/\d/);
+ for(const metrics of ['loading','error','changed']){
+  const guarded=inspect(cases.full,{metrics});
+  assert.equal(guarded.state,metrics);assert.doesNotMatch(guarded.tokens+guarded.usd,/\d/);
+ }
+ const multi=inspect(cases.full,{attributable:false});
+ assert.equal(multi.state,'unattributed');assert.doesNotMatch(multi.tokens+multi.usd,/\d/);
+}
+async function historicalRead(){
+ // Actual DB + plain and compressed synthetic rollouts. Only this explicitly
+ // requested path may read expired observation windows.
+ const previousFile=add('a8'),earlier=start-2*3600000;
+ db.prepare('UPDATE threads SET created_at_ms=?,updated_at_ms=?,tokens_used=? WHERE id=?').run(earlier,start-1,3300,'a8');
+ const record=(at,turn,owner)=>use(at,turn).replace('"thread_id":"aa"','"thread_id":"'+owner+'"');
+ const mark=(at,end,used,owner,plan_type='plus')=>quota(at,{plan_type,secondary:bucket(10080,end,used)},owner);
+ const last=[
+  mark(earlier,start,10,'a8'),record(earlier+60000,'p1','a8'),record(earlier+90000,'p2','a8'),
+  mark(earlier+120000,start,30,'a8'),record(earlier+180000,'p3','a8'),mark(start-1000,start,50,'a8')
+ ];
+ fs.writeFileSync(previousFile+'.zst',zstdCompressSync(Buffer.from(last.join('\n')+'\n')));
+ const current=(plan='plus')=>[
+  mark(start+1000,reset,10,'aa',plan),use(start+30000,'c1'),use(start+60000,'c2'),
+  mark(start+120000,reset,20,'aa',plan),use(start+240000,'c3'),use(start+240000,'c3'),mark(now,reset,30,'aa',plan)
+ ];
+ const readHistory=snapshotId=>quotaOverview({history:true,snapshotId});
+ const quickOnly=data=>assert.ok(!Object.hasOwn(data,'weeklyHistory'),'history must be opt-in and bound to the current snapshot');
+ write(file,current());
+ const quick=await quotaOverview();
+ quickOnly(quick);quickOnly(await quotaOverview({enrich:true,snapshotId:quick.snapshotId}));
+ quickOnly(await quotaOverview({history:true}));
+ quickOnly(await readHistory('not-a-ticket'));
+ quickOnly(await quotaOverview({history:true,enrich:true,snapshotId:quick.snapshotId}));
+ const reply=await readHistory(quick.snapshotId),h=reply.weeklyHistory;
+ assert.equal(reply.snapshotId,quick.snapshotId);
+ assert.equal(h.current.reset,reset);assert.equal(h.previous.reset,start);
+ assert.equal(h.current.usedTokens,3300);assert.equal(h.previous.usedTokens,3300);
+ closeTo(h.current.usedCostUsd,.00615);closeTo(h.previous.usedCostUsd,.00615);
+ assert.equal(h.current.fullTokens,16500);assert.equal(h.previous.fullTokens,8250);
+ closeTo(h.current.fullCostUsd,.03075);closeTo(h.previous.fullCostUsd,.015375);
+ assert.equal(h.comparison.direction,'increase');closeTo(h.comparison.changePct,100);
+ assert.doesNotMatch(JSON.stringify(h),/PRIVATE|SENSITIVE|rollout|thread_id|account_id|user_id|response_id|\.jsonl|\.sqlite/);
+ write(file,current('pro_max'));
+ const max=await quotaOverview();assert.equal(max.groups[0].short,null);
+ quickOnly(await readHistory(quick.snapshotId));
+ const changed=await readHistory(max.snapshotId);
+ assert.equal(changed.weeklyHistory.current.plan,'Pro Max');
+ assert.equal(changed.weeklyHistory.current.fullTokens,16500);
+ assert.equal(changed.groups[0].short,null);
+ write(file,[...current(),quota(now-30,{limit_id:'codex-extra',primary:bucket(10080,reset,5)})]);
+ const multi=await quotaOverview();assert.equal(multi.groups.length,2);quickOnly(await readHistory(multi.snapshotId));
+ write(file,current('unknown'));
+ const unknown=await quotaOverview();assert.equal(unknown.plan,null);quickOnly(await readHistory(unknown.snapshotId));
+ write(file,[quota(now,{primary:bucket(300,shortReset,12)})]);
+ const short=await quotaOverview();assert.equal(short.groups[0].weekly,null);quickOnly(await readHistory(short.snapshotId));
+ write(file,current());
+ fs.appendFileSync(file,use(now+1,'unfinished-history').slice(0,-7));
+ const partial=(await readHistory((await quotaOverview()).snapshotId)).weeklyHistory;
+ assert.equal(partial.incomplete,true);
+ assert.equal(partial.comparison.direction,'unknown');assert.equal(partial.comparison.changePct,null);
+ db.prepare('DELETE FROM threads WHERE id=?').run('a8');
+ write(file,current());
+}
+function normalizedWeeks(){
+ // Keep plan-reference cases independent of the machine date. Both anchors
+ // are well after the October 2026 reference date, with time still left.
+ const end=Date.UTC(2027,2,18,12),clock=end-day;
+ const segment=(reset,plan,mult,spent,unitTokens=1000,unitCost=10,model='demo-model')=>{
+  const first=reset-3*day,last=first+day,tag='sample-'+reset+'-';
+  const samples=[90,90-spent/2,90-spent].map((remaining,i)=>({at:first+i*day/2,reset,remaining,plan}));
+  const amount=unitTokens*mult*spent/100,fee=unitCost==null?null:unitCost*mult*spent/100;
+  const usage=[1,2,3,4].map(i=>({at:first+i*day/4,total:amount/4,costUsd:fee==null?null:fee/4,eventId:tag+i,model}));
+  // Neither the left anchor nor requests after the last reading may alter capacity.
+  usage.push(...[first,last+1].map((at,i)=>({at,total:20000,costUsd:500,eventId:tag+'outside-'+i,model})));
+  return {reset,plan,samples,usage};
+ };
+ const together=(latest,older,extra={})=>weeklyHistory({now:clock,currentReset:end,plan:latest.plan,
+  samples:[...latest.samples,...older.samples],usage:[...latest.usage,...older.usage],...extra});
+ const unknown=history=>{
+  assert.equal(history.comparison.direction,'unknown');
+  assert.equal(history.comparison.changePct,null,'unavailable comparisons are never reported as zero change');
+ };
+ const old=segment(end-week,'Pro Lite',10,40),max=segment(end,'Pro Max',50,20);
+ const equal=together(max,old);
+ assert.equal(equal.basis,'Plus');
+ assert.deepEqual(equal.periods.map(p=>p.reset),[end,end-week]);
+ assert.equal(equal.current.key,String(end));assert.equal(equal.previous.key,String(end-week));
+ assert.equal(equal.current.multiplier,50);assert.equal(equal.previous.multiplier,10);
+ assert.equal(equal.current.spentPct,20);assert.equal(equal.previous.spentPct,40);
+ assert.equal(equal.current.usedTokens,10000);assert.equal(equal.previous.usedTokens,4000);
+ closeTo(equal.current.usedCostUsd,100);closeTo(equal.previous.usedCostUsd,40);
+ assert.equal(equal.current.fullTokens,50000);assert.equal(equal.previous.fullTokens,10000);
+ closeTo(equal.current.fullCostUsd,500);closeTo(equal.previous.fullCostUsd,100);
+ for(const p of [equal.current,equal.previous]){
+  closeTo(p.plusTokens,1000);closeTo(p.plusCostUsd,10);
+ }
+ assert.equal(equal.comparison.metric,'costUsd');assert.equal(equal.comparison.relation,'weekly');
+ assert.equal(equal.comparison.direction,'stable');closeTo(equal.comparison.changePct,0);
+ for(const [plan,multiplier] of [['Plus',1],['Pro Lite',10],['Pro',20],['Pro Max',50]]){
+  const h=together(segment(end,plan,multiplier,20),old);
+  assert.equal(h.current.multiplier,multiplier);
+  for(const metric of ['costUsd','tokens']){
+   assert.equal(h.comparisons[metric].direction,'stable');closeTo(h.comparisons[metric].changePct,0);
+  }
+ }
+ for(const [pct,direction] of [[-10,'decrease'],[-5.2,'decrease'],[-5,'stable'],[5,'stable'],[5.2,'increase'],[10,'increase']]){
+  const h=together(segment(end,'Pro Max',50,20,1000+10*pct,10+pct/10),old);
+  assert.equal(h.comparison.direction,direction);
+  for(const metric of ['costUsd','tokens']){
+   assert.equal(h.comparisons[metric].direction,direction);closeTo(h.comparisons[metric].changePct,pct);
+  }
+ }
+ const divergent=together(segment(end,'Pro Max',50,20,1200,8),old);
+ assert.equal(divergent.comparison.metric,'costUsd');closeTo(divergent.comparison.changePct,-20);
+ closeTo(divergent.comparisons.tokens.changePct,20);
+ const noFee=together(segment(end,'Pro Max',50,20,1200,null),old);
+ assert.equal(noFee.current.fullCostUsd,null);assert.equal(noFee.current.plusCostUsd,null);
+ assert.equal(noFee.comparison.metric,'tokens');closeTo(noFee.comparison.changePct,20);
+ const disjoint=together(segment(end,'Pro Max',50,20,1200,null,'other-model'),old);
+ unknown(disjoint);assert.equal(disjoint.comparisons.tokens.changePct,null);
+ const planOverride=compareWeeklyHistory(equal,{plans:{'Pro Max':25},weeks:[]});
+ assert.equal(planOverride.current.multiplier,25);closeTo(planOverride.current.plusCostUsd,20);
+ closeTo(planOverride.comparison.changePct,100);
+ const oneWeek=compareWeeklyHistory(equal,{plans:{'Pro Max':25},weeks:[{plan:'Pro Max',reset:end,multiplier:100}]});
+ assert.equal(oneWeek.current.multiplier,100);assert.equal(oneWeek.previous.multiplier,10);
+ closeTo(oneWeek.current.plusTokens,500);closeTo(oneWeek.comparison.changePct,-50);
+ assert.equal(equal.current.multiplier,50);closeTo(equal.comparison.changePct,0);
+ const baseline=together(segment(end,'Plus',1,20),old);
+ const protectedBase=compareWeeklyHistory(baseline,{plans:{Plus:40},weeks:[{plan:'Plus',reset:end,multiplier:60}]});
+ assert.equal(protectedBase.current.multiplier,1);assert.equal(protectedBase.current.multiplierSource,'baseline');
+ for(const multiplier of [0,-1,1001,.0005,1.12345,Infinity,'50']){
+  const ignored=compareWeeklyHistory(equal,{plans:{'Pro Max':multiplier}});
+  assert.equal(ignored.current.multiplier,50);assert.equal(ignored.current.multiplierSource,'reference');
+ }
+ const wrongWeek=compareWeeklyHistory(equal,{weeks:[{plan:'Pro Lite',reset:end,multiplier:33}]});
+ assert.equal(wrongWeek.current.multiplier,50);assert.equal(wrongWeek.previous.multiplier,10);
+ const before=Date.UTC(2026,9,28,12),legacy=segment(before,'Pro Max',50,20);
+ const historic=weeklyHistory({now:before-day,currentReset:before,plan:legacy.plan,samples:legacy.samples,usage:legacy.usage});
+ assert.equal(historic.current.multiplier,null);assert.equal(historic.current.plusTokens,null);
+ assert.equal(historic.current.fullTokens,50000,'raw full estimate remains separate from unavailable reference factors');
+ const early=together(max,segment(end-week+36*3600000,'Pro Lite',10,40));
+ assert.equal(early.comparison.relation,'early_reset');assert.equal(early.comparison.direction,'stable');
+ closeTo(early.comparison.changePct,0);
+ const delayed=together(max,segment(end-week-2000,'Pro Lite',10,40));
+ assert.equal(delayed.comparison.relation,'weekly');assert.equal(delayed.comparison.direction,'stable');
+ const missed=together(max,segment(end-2*week,'Pro Lite',10,40));
+ unknown(missed);assert.equal(missed.previous,null);assert.equal(missed.comparison.reason,'missing_week');
+ assert.equal(missed.current.fullTokens,50000);
+ const mixed=together({...max,samples:max.samples.map((p,i)=>i===1?{...p,plan:'Pro'}:p)},old);
+ unknown(mixed);assert.equal(mixed.current?.fullCostUsd??null,null);assert.equal(mixed.current?.fullTokens??null,null);
+ assert.equal(mixed.comparison.reason,'mixed_plans');
+ const conflict=together({...max,samples:[...max.samples,{...max.samples[1],remaining:51}]},old);
+ unknown(conflict);assert.equal(conflict.comparison.reason,'conflict');
+ assert.equal(conflict.current.fullCostUsd,null);
+ const unknownPlan=together(segment(end,'Team',1,20),old);
+ unknown(unknownPlan);assert.equal(unknownPlan.current?.plusCostUsd??null,null);
+ assert.equal(unknownPlan.current?.plusTokens??null,null);
+ const insufficient=together({...max,samples:max.samples.slice(0,1)},old);
+ unknown(insufficient);assert.equal(insufficient.current?.fullTokens??null,null);
+ const flat=together({...max,samples:max.samples.map(p=>({...p,remaining:90}))},old);
+ unknown(flat);assert.equal(flat.current?.fullCostUsd??null,null);
+ const repeated=together({...max,samples:[...max.samples,max.samples[1]],usage:[...max.usage,max.usage[0]]},old);
+ closeTo(repeated.current.fullCostUsd,500);assert.equal(repeated.current.fullTokens,50000);
+ closeTo(repeated.comparison.changePct,0);
+ const plateau=together({...max,samples:[
+  max.samples[0],{...max.samples[1],remaining:90},max.samples[2],
+  {...max.samples[2],at:max.samples[2].at+3600000}
+ ]},old);
+ assert.equal(plateau.current.usedTokens,10000,'flat internal samples roll forward; a flat suffix is not additional consumption');
+ closeTo(plateau.current.fullCostUsd,500);
+ const staircase=(values,adjust=x=>x)=>{
+  const samples=values.map((remaining,i)=>({at:end-3*day+i*60000,reset:end,plan:'Pro Max',remaining}));
+  const usage=samples.slice(1).map((p,i)=>({at:p.at,total:1100,costUsd:.00205,model:'demo-model',eventId:'signal-'+i}));
+  return together({...max,samples,usage:adjust(usage)},old);
+ };
+ const minimum=staircase([99,99,99,98]);
+ assert.equal(minimum.current.requests,3);assert.equal(minimum.current.spentPct,1);
+ closeTo(minimum.current.fullTokens,330000);closeTo(minimum.current.fullCostUsd,.615);
+ for(const weak of [
+  staircase([99,99,99,98.0001]),staircase([99,99,95]),
+  staircase([99,99,99,98],u=>[...u,{...u[0],total:2200}])
+ ]){
+  unknown(weak);assert.equal(weak.current.fullTokens,null);assert.equal(weak.current.fullCostUsd,null);
+ }
+ const recovery=staircase([100,80,82,78],u=>u.flatMap((a,i)=>[a,{...a,at:a.at-1,eventId:'extra-signal-'+i}]));
+ assert.equal(recovery.current.spentPct,22,'do not charge the same two percentage points twice after recovery');
+ const mixedModel=together(segment(end,'Pro Max',50,20,1000,10,'alternative-model'),old);
+ assert.equal(mixedModel.comparison.metric,'costUsd');closeTo(mixedModel.comparison.changePct,0);
+ assert.equal(mixedModel.comparisons.tokens.changePct,null);
+ const firstOnly=together(max,{samples:[],usage:[]});
+ unknown(firstOnly);assert.equal(firstOnly.previous,null);
+ const gap=together(max,old,{incomplete:true,gaps:[{from:max.samples[0].at,to:max.samples.at(-1).at}]});
+ unknown(gap);assert.equal(gap.current?.fullTokens??null,null);
+ const unknownCoverage=together(max,old,{incomplete:true});
+ unknown(unknownCoverage);assert.equal(unknownCoverage.comparison.reason,'incomplete');
+ const gapUsage=max.usage.map((u,i)=>i===2?{...u,total:1250,costUsd:12.5}:u);
+ gapUsage.push({...gapUsage[2],at:gapUsage[2].at+1,eventId:'extra-tail'});
+ const oneGap=together({...max,usage:gapUsage},old,{incomplete:true,gaps:[{from:max.samples[0].at+1,to:max.samples[1].at+1}]});
+ assert.equal(oneGap.current.usedTokens,5000);assert.equal(oneGap.current.spentPct,10);
+ assert.equal(oneGap.current.confidence,'low');assert.ok(oneGap.current.flags.includes('gap'));
+ const overlap=together(max,segment(end-12*3600000,'Pro Lite',10,40));
+ unknown(overlap);assert.equal(overlap.comparison.reason,'conflict');
+ const lower=together(segment(end,'Pro Max',50,20,976,9.76),old);
+ const higher=together(segment(end,'Pro Max',50,20,1024,10.24),old);
+ const large=together(segment(end,'Pro Max',50,20,200000000),segment(end-week,'Pro Lite',10,40,100000000));
+ return {equal,divergent,oneWeek,early,missed,mixed,unknownPlan,insufficient,lower,higher,large};
+}
+function comparisonCopy({equal,divergent,early,lower,higher,large}){
+ const english=quotaUi('en');
+ for(const [history,metric,zh,en] of [
+  [divergent,'costUsd','相比上周少了 20.0%','20.0% less than last week'],
+  [divergent,'tokens','相比上周多了 20.0%','20.0% more than last week'],
+  [lower,'costUsd','相比上周基本不变（−2.4%）','Steady vs. last week (−2.4%)'],
+  [higher,'costUsd','相比上周基本不变（+2.4%）','Steady vs. last week (+2.4%)'],
+  [equal,'costUsd','相比上周基本不变（0.0%）','Steady vs. last week (0.0%)'],
+  [early,'costUsd','本期较上期基本不变（0.0%）（提前重置）','Steady vs. prior period (0.0%) (early reset)']
+ ]){
+  for(const [renderer,expected] of [[ui,zh],[english,en]]){
+   const card=renderer.WeeklyHistoryContent({history,metric});
+   assert.equal(visibleText(lookup(card,'pt-weekly-comparison')),expected);
+  }
+ }
+ for(const [unit,oldAmount,newAmount] of [
+  ['exact','100,000,000','200,000,000'],['zh','1亿','2亿'],['auto','100M','200M']
+ ]){
+  const renderer=quotaUi('zh-CN',unit);
+  const card=renderer.WeeklyHistoryContent({history:large,metric:'tokens'});
+  const amount=id=>visibleText(lookup(card,id).children.find(n=>n?.tag==='strong'));
+  assert.equal(amount('pt-weekly-previous'),oldAmount);
+  assert.equal(amount('pt-weekly-current'),newAmount);
+  const chart=card.children.find(n=>n?.tag===renderer.QuotaUnitChart);
+  const body=chart.tag(chart.props);
+  const axis=body.children.find(n=>n?.props?.className==='pt-unit-stage').children.find(n=>n?.props?.className==='pt-unit-y-axis');
+  const labels=axis.children.filter(n=>n?.tag==='text'&&n.props?.className==='pt-unit-axis').map(visibleText);
+  assert.ok(labels.includes(oldAmount)&&labels.includes(newAmount),'axis and cards disagree in '+unit+': '+labels.join(', '));
+  assert.equal(new Set(labels).size,labels.length);
+ }
+}
+function historicalCards({equal,divergent,oneWeek,early,missed,mixed,unknownPlan,insufficient}){
+ const render=(history,options={})=>ui.WeeklyHistoryContent({history,settings:{plans:{},weeks:[]},...options});
+ const control=(v,key)=>lookup(v,'pt-weekly-'+key);
+ const value=(v,key)=>visibleText(control(v,key).children.find(n=>n?.tag==='strong'));
+ const state=(v,direction)=>{
+  const summary=control(v,'comparison');
+  assert.equal(summary.props['data-direction'],direction);
+  assert.doesNotMatch(visibleText(summary),/已用|剩余|NaN|Infinity/);
+  if(direction==='unknown')assert.doesNotMatch(visibleText(summary),/基本不变|多了|少了|\d+%/);
+  return visibleText(summary);
+ };
+ let metric='costUsd',selectedKey;
+ const show=()=>render(equal,{metric,selectedKey,onMetric:id=>{metric=id},onSelect:key=>{selectedKey=key}});
+ const costs=show();
+ assert.match(state(costs,'stable'),/基本不变/);
+ assert.equal(control(costs,'comparison').props['data-confidence'],equal.comparisons.costUsd.confidence);
+ // Observed costs were $100 and $40 here. Both completed, normalized
+ // estimates must be $10.00, including the input to the history chart.
+ assert.equal(value(costs,'current'),'$10.00');assert.equal(value(costs,'previous'),'$10.00');
+ const chart=costs.children.find(item=>Array.isArray(item?.props?.points));
+ assert.ok(chart?.props.points.length===2&&chart.props.points.every(p=>p.value===10&&p.estimated===true));
+ assert.equal(value(costs,'pro-prolite'),'$100.00');assert.equal(value(costs,'pro-pro'),'$200.00');
+ assert.equal(value(costs,'pro-promax'),'$500.00');
+ control(costs,'tokens').props.onClick();assert.equal(metric,'tokens');
+ const tokens=show();assert.equal(value(tokens,'current'),'1,000');assert.equal(value(tokens,'previous'),'1,000');
+ assert.equal(value(tokens,'pro-promax'),'50,000');
+ control(tokens,'row-1').props.onClick();
+ assert.equal(selectedKey,equal.previous.key);assert.equal(control(show(),'selected').props['data-reset'],selectedKey);
+ assert.match(state(render(divergent),'decrease'),/少了/);
+ assert.match(state(render(divergent,{metric:'tokens'}),'increase'),/多了/);
+ assert.equal(value(render(oneWeek),'current'),'$5.00');
+ assert.match(state(render(early),'stable'),/本期较上期/);
+ assert.match(state(render(missed),'unknown'),/缺少相邻周/);
+ for(const unavailable of [mixed,unknownPlan,insufficient]){
+  const card=render(unavailable);
+  state(card,'unknown');assert.equal(value(card,'current'),'暂无估值');
+ }
+}
 try{
  const invalid=[
   quota(start-1,{primary:bucket(10080,reset,5)}),
@@ -91,6 +618,7 @@ try{
  assert.deepEqual(await quotaOverview(),empty);
  const plans=[
   ['free','Free'],['go','Go'],['plus','Plus'],['pro','Pro'],['prolite','Pro Lite'],['promax','Pro Max'],
+  ['Pro 100','Pro Lite'],['pro_200','Pro'],['pro-500','Pro Max'],['pro 999',null],
   ['team','Team'],['business','Business'],['enterprise','Enterprise'],['edu','Edu'],['edu_plus','Edu Plus'],['edu_pro','Edu Pro'],
   ['sci','Sci'],['sci_plus','Sci Plus'],['unknown',null],['ent26',null],['PRIVATE_LABEL',null],['pro PRIVATE',null],[null,null],['constructor',null]
  ];
@@ -157,6 +685,12 @@ try{
  assert.equal(weekly.estimateTokens,null);assert.equal(short.estimateUsd,null);
  assert.doesNotMatch(JSON.stringify(quick),/PRIVATE|SENSITIVE|example|rollout|credit|thread|account|user_id|used_percent/);
  db.prepare('DELETE FROM threads WHERE id=?').run('cc');
+ // The fast path ignored the uncommitted final line. Until it is complete
+ // the preceding observations are useful but cannot certify a full ledger.
+ const trailing=await quotaOverview({enrich:true});
+ partialLedger(trailing.groups[0].weekly,2200,.0041);
+ partialLedger(trailing.groups[0].short,1100,.00205);
+ write(file,readings);
  const enriched=await quotaOverview({enrich:true});
  assert.equal(enriched.groups[0].weekly.tokens,2200);
  assert.equal(enriched.groups[0].short.tokens,1100);
@@ -187,6 +721,7 @@ try{
  db.prepare('UPDATE threads SET updated_at_ms=?, created_at_ms=?,tokens_used=? WHERE id=?').run(start+5,start,400,'a0');
  const incomplete=await quotaOverview({enrich:true});
  assert.equal(incomplete.groups[0].weekly.tokens,null);assert.equal(incomplete.groups[0].short.tokens,1100);
+ partialLedger(incomplete.groups[0].weekly,2200,.0041);
  fs.writeFileSync(emptyFile+'.zst',zstdCompressSync(Buffer.from(use(start+5,'compressed').replace('"thread_id":"aa"','"thread_id":"a0"')+'\n')));
  assert.equal((await quotaOverview({enrich:true})).groups[0].weekly.tokens,3300);
  db.prepare('DELETE FROM threads WHERE id=?').run('a0');
@@ -206,6 +741,9 @@ try{
  assert.equal(groups.length,2);assert.equal(groups[0].label,'Codex');
  assert.equal(groups[1].short.remaining,0);assert.equal(groups[1].weekly,null);
  assert.equal(groups[1].short.tokens,null);
+ for(const period of [groups[0].weekly,groups[0].short,groups[1].short]){
+  assert.equal(period.estimateReason,'multiple_groups');noLedger(period);
+ }
  write(file,[quota(now,{plan_type:'unknown',primary:bucket(10080,reset,0)})]);
  const noPlan=await quotaOverview({enrich:true});
  assert.equal(noPlan.plan,null);assert.equal(noPlan.groups[0].weekly.remaining,100);
@@ -246,9 +784,23 @@ try{
  assert.equal(descending.period.sampleCount,301);assert.equal(descending.period.estimateTokens,11000);
  assert.ok(Math.abs(descending.period.estimateUsd-.0205)<1e-9);
  console.log('Current pace and observed projections, 301-sample segments and sparse recovery passed.');
+ const cases=await usageCases(currentScope());
+ checkBreakdown(cases);
+ const histories=normalizedWeeks();
+ historicalCards(histories);
+ comparisonCopy(histories);
+ console.log('Weekly direction strings, steady signed differences and Token axis/card units passed.');
+ await historicalRead();
+ console.log('Normalized 100% weekly capacity, plan/period multipliers, early resets, missing weeks and +/-5% boundaries passed.');
+ console.log('Measured weekly usage, pricing coverage, excluded scope, truncated records and snapshot binding passed.');
+ console.log('Weekly measured vs full/segment estimates, toggle, partial-price labels and no false zeros passed.');
+ const historyTicket=(await quotaOverview()).snapshotId;
+ const pendingHistory=quotaOverview({history:true,snapshotId:historyTicket});
  const pending=quotaOverview({enrich:true});
  write(add('dd','two','other'),[quota(now,{primary:bucket(10080,reset,1)},'dd')]);
  assert.deepEqual(await pending,empty);
+ assert.deepEqual(await pendingHistory,empty);
+ assert.deepEqual(await quotaOverview({history:true,snapshotId:historyTicket}),empty);
  assert.deepEqual(await quotaOverview({enrich:true}),empty);
  console.log('Quota windows, history, estimates (1% and 3 requests), missing data, pricing, privacy and scope checks passed.');
 }finally{db.close()}

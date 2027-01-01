@@ -804,6 +804,11 @@ class SuiteSpec {
    return;
   }
   await Wait("a('pt-quota-weekly-0').querySelector('[role=meter]')?.getAttribute('aria-valuenow')==='62.5'&&a('pt-quota-weekly-0').textContent.includes('62.5%')&&!!a('agy-quota-burn-trigger-active-0-0')","remaining week from latest measurement");
+  // The indexed single-pool fixture has two priced requests, too few for
+  // projection. A residual second pool prevents reliable cost attribution.
+  if(Path.GetFileName(Environment.GetEnvironmentVariable("CODEX_HOME"))=="weekly-only")
+   await WeeklyNumbers("usage","usage","count('2.2K','2,200','2.2K')","'≈'+fx(0.00315)");
+  else await WeeklyNumbers("unattributed","","'无法归属'","'暂不计价'");
   if(quick)await QuickSurface("weekly-only quota");
   if(capture)await Shot(quick?"pro-max-quick":"pro-max-weekly");
   await Js("a('agy-quota-burn-trigger-active-0-0').click()");
@@ -812,6 +817,465 @@ class SuiteSpec {
   if(capture&&!quick)await Shot("pro-max-history");
   await Js("a('agy-quota-burn-trigger-active-0-0').click()");
   await Wait("!a('agy-quota-burn-popover')&&!a('pt-quota-chart-weekly-0')","weekly-only history closed");
+ }
+ // Exercise the real page and host bridge using only the isolated weekly-only
+ // profile. Hold individual quota replies so a stale reply can arrive last.
+ // All other requests, preferences and UI events still use the real host.
+ sealed class QuotaReplay:IDisposable {
+  sealed class Request {
+   public string action{get;set;} public string op{get;set;}
+   public string body{get;set;} public string ticket{get;set;}
+  }
+  sealed class WeekOverride {
+   public string plan{get;set;} public long reset{get;set;} public double multiplier{get;set;}
+  }
+  sealed class Factors {
+   public System.Collections.Generic.Dictionary<string,double> plans{get;set;}
+   public WeekOverride[] weeks{get;set;}
+  }
+  sealed class Query {
+   public bool enrich{get;set;} public bool history{get;set;} public string snapshotId{get;set;}
+   public string historyScopeId{get;set;} public bool refresh{get;set;}
+   public bool cancel{get;set;}
+   public Factors save{get;set;}
+  }
+  const long WeekMs=604800000L;
+  static string Scope(char key){return new string(key,22)+"f0";}
+  readonly bool captureHistory;
+  public bool EarlierReadCancelled{get;private set;}
+  public long Reset(int ago){return at+4*86400000L-ago*WeekMs;}
+  static object EmptyHistory(){
+   return new{basis="Plus",periods=new object[0],current=(object)null,previous=(object)null,
+    comparisons=new{costUsd=(object)null,tokens=(object)null},flags=new string[0],incomplete=false};
+  }
+  static object EmptySettings(){return new{plans=new object(),weeks=new object[0]};}
+  readonly System.Collections.Generic.Dictionary<string,object> emptyReplies=new System.Collections.Generic.Dictionary<string,object>();
+  readonly System.Collections.Generic.Queue<Request> pending=new System.Collections.Generic.Queue<Request>();
+  readonly JavaScriptSerializer json=new JavaScriptSerializer();
+  readonly CoreWebView2 view;
+  readonly EventHandler<CoreWebView2WebMessageReceivedEventArgs> receive;
+  readonly long at=DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()-5000;
+  public QuotaReplay(bool history=false){
+   captureHistory=history;
+   if(!(bool)Get(panel,"test")||Path.GetFileName(Environment.GetEnvironmentVariable("CODEX_HOME"))!="weekly-only")
+    throw new Exception("quota replay requires an isolated weekly-only test panel");
+   view=Web;
+   receive=(EventHandler<CoreWebView2WebMessageReceivedEventArgs>)Delegate.CreateDelegate(
+    typeof(EventHandler<CoreWebView2WebMessageReceivedEventArgs>),panel,T("CommunityPage").GetMethod("Receive",flags));
+   view.WebMessageReceived-=receive;
+   view.WebMessageReceived+=Route;
+  }
+  public void Dispose(){view.WebMessageReceived-=Route;view.WebMessageReceived+=receive;}
+  void Route(object sender,CoreWebView2WebMessageReceivedEventArgs args){
+   if(args.Source==view.Source&&args.WebMessageAsJson.Contains("quotaOverview")){
+    var request=json.Deserialize<Request>(args.TryGetWebMessageAsString());
+    if(request!=null&&request.action=="suite"&&request.op=="quotaOverview"){
+     var q=json.Deserialize<Query>(request.body);
+     // Older metric-only cases receive a matching, empty history. Replay
+     // tests for prior weeks queue that request behind the ledger instead.
+     object result;
+     if(q.cancel&&q.history&&!q.enrich&&!q.refresh&&q.save==null&&captureHistory&&!EarlierReadCancelled&&
+        q.snapshotId==new string('8',24)&&q.historyScopeId==Scope('8')){
+      EarlierReadCancelled=true;
+      view.PostWebMessageAsJson(json.Serialize(new{type="suite",ticket=request.ticket,ok=true,result=new{q.snapshotId,cancelled=true}}));
+     }else if(q.history&&!q.enrich&&q.save==null&&!captureHistory&&emptyReplies.TryGetValue(q.snapshotId??"",out result)){
+      if(q.cancel)result=new{q.snapshotId,cancelled=true};
+      view.PostWebMessageAsJson(json.Serialize(new{type="suite",ticket=request.ticket,ok=true,result}));
+     }else pending.Enqueue(request);
+     return;
+    }
+   }
+   receive(sender,args);
+  }
+  async Task<string> Next(bool enrich,string id,bool history=false,string save=null,bool force=false){
+   for(int i=0;pending.Count==0&&i<120;i++)await Task.Delay(20);
+   if(pending.Count==0)throw new Exception("missing quota "+(history?"history":enrich?"ledger":"snapshot")+" request");
+   var request=pending.Dequeue();
+   var query=json.Deserialize<Query>(request.body);
+   if(query.cancel||query.enrich!=enrich||query.history!=history||query.snapshotId!=id||String.IsNullOrEmpty(request.ticket))
+    throw new Exception("unexpected quota request order or snapshot identity");
+   if(history&&query.historyScopeId!=Scope(id[0]))throw new Exception("weekly request lost its history scope");
+   if(force&&!query.refresh)throw new Exception("history retry must revalidate cached results");
+   if(save==null&&query.save!=null)throw new Exception("unexpected weekly factor change");
+   if(save!=null){
+    var values=query.save;
+    if(values==null||values.plans==null||values.weeks==null)throw new Exception("missing weekly factors");
+    if(save=="manual"){
+     if(values.plans.Count!=1||!values.plans.ContainsKey("Pro Max")||values.plans["Pro Max"]!=40||
+        values.weeks.Length!=1||values.weeks[0].plan!="Pro"||values.weeks[0].reset!=Reset(1)||values.weeks[0].multiplier!=25)
+      throw new Exception("plan and dated overrides must stay separate");
+    }else if(values.plans.Count+values.weeks.Length!=0)throw new Exception("weekly factor reset did not clear both maps");
+   }
+   return request.ticket;
+  }
+  public void Reply(string ticket,char key,string kind,double remaining=62.5,string scenario=null){
+   if(kind=="error"){
+    view.PostWebMessageAsJson(json.Serialize(new{type="suite",ticket,ok=false,error="ACTION_FAILED"}));
+    return;
+   }
+   bool loading=kind=="pending",partial=kind=="partial",missing=kind=="unpriced",
+    stable=kind=="stable_segment",full=kind=="ok",empty=kind=="no_usage";
+   var window=new System.Collections.Generic.Dictionary<string,object>{
+    {"mins",10080},{"remaining",remaining},{"reset",Reset(0)},
+    {"points",new[]{new{at=at-3600000,remaining=Math.Max(76d,remaining)},new{at=at,remaining}}},{"sampleCount",2},
+    {"estimateReason",partial?"unpriced":kind}
+   };
+   if(key=='f'){
+    window["points"]=new[]{new{at=at-3600000,remaining=65.5},new{at=at-2700000,remaining=66.5},
+     new{at=at-1800000,remaining=65.5},new{at=at-900000,remaining=64.5},new{at=at,remaining}};
+    window["sampleCount"]=5;
+   }
+   if(!loading&&!empty){
+    window["requests"]=4;window["pricedRequests"]=partial?3:missing?0:4;
+    window["tokens"]=window["observedTokens"]=36000000;
+    window["partialUsage"]=false;window["partialPrice"]=partial||missing;
+    if(!missing)window["pricedUsd"]=partial?12.5:18.75;
+    if(!partial&&!missing)window["costUsd"]=18.75;
+    if(full||partial||missing)window["estimateTokens"]=96000000;
+    if(full)window["estimateUsd"]=50;
+    if(stable){
+     window["segmentEstimateTokens"]=108000000;window["segmentEstimateUsd"]=54;
+     window["segmentRequests"]=3;window["segmentUsedPercent"]=3;
+     window["segmentStart"]=at-1800000;window["segmentEnd"]=at;
+    }
+   }
+   var payload=new System.Collections.Generic.Dictionary<string,object>{
+    {"plan","Pro Max"},{"asOf",at},{"groups",new[]{new{label="Codex",weekly=window}}}
+   };
+   if(key!='-')payload["snapshotId"]=new string(key,24);
+   if(captureHistory)payload["historyScopeId"]=Scope(key);
+   if(loading&&!captureHistory){
+    var answer=new System.Collections.Generic.Dictionary<string,object>(payload);
+    answer["weeklyHistory"]=EmptyHistory();answer["historySettings"]=EmptySettings();
+    emptyReplies[key=='-'?"":new string(key,24)]=answer;
+   }
+   if(scenario!=null){
+    bool manual=scenario=="manual";
+    payload["weeklyHistory"]=scenario=="empty"?EmptyHistory():Weeks(manual,scenario=="gap");
+    if(manual){
+     payload["historySettings"]=new{plans=new System.Collections.Generic.Dictionary<string,double>{{"Pro Max",40}},
+      weeks=new[]{new{plan="Pro",reset=Reset(1),multiplier=25}}};
+    }else payload["historySettings"]=EmptySettings();
+   }
+   view.PostWebMessageAsJson(json.Serialize(new{type="suite",ticket,ok=true,result=payload}));
+  }
+  public async Task<string> Begin(char key,double remaining=62.5,bool refresh=true){
+   if(refresh)await Js("window.dispatchEvent(new Event('pt-quota-refresh'))");
+   Reply(await Next(false,null),key,"pending",remaining);
+   return await Next(true,key=='-'?null:new string(key,24));
+  }
+  // The two adjacent observations deliberately changed plans. Raw capacity
+  // rose from $25 to $50 while the equivalent per Plus fell from $1.25 to $1.
+  // Their spent percentages (82% and 37.5%) do not determine either change.
+  object Period(int ago,string plan,double reference,double fullUsd,long fullTokens,double spent,bool manual){
+   long reset=Reset(ago);
+   bool missing=ago==3,overrideWeek=manual&&ago==1,overridePlan=manual&&ago==0;
+   double multiplier=overrideWeek?25:overridePlan?40:reference;
+   return new{key=reset.ToString(),plan,planKey=plan.Replace(" ","").ToLowerInvariant(),reset,
+    start=reset-WeekMs,end=reset,firstAt=reset-WeekMs+1800000,lastAt=ago==0?at:reset-1800000,
+    isCurrent=ago==0,multiplier,referenceMultiplier=reference,
+    multiplierSource=overridePlan||overrideWeek?"manual":plan=="Plus"?"baseline":"reference",
+    spentPct=spent,usedTokens=missing?240000L:(long)(fullTokens*spent/100),usedCostUsd=missing?0.1:fullUsd*spent/100,
+    fullTokens=missing?(long?)null:fullTokens,fullCostUsd=missing?(double?)null:fullUsd,
+    plusTokens=missing?(double?)null:fullTokens/multiplier,plusCostUsd=missing?(double?)null:fullUsd/multiplier,
+    confidence=missing?"none":"high",samples=missing?1:12,
+    flags=missing?new[]{"insufficient_samples"}:new string[0]};
+  }
+  static object Comparison(string metric,double change,bool gap){
+   return new{metric,changePct=gap?(double?)null:change,
+    direction=gap?"unknown":change>0?"increase":"decrease",confidence=gap?"none":"high",
+    relation=gap?null:"weekly",reason=gap?"missing_week":null,flags=new string[0]};
+  }
+  object Weeks(bool manual,bool gap){
+   var periods=new[]{
+    Period(0,"Pro Max",50,50,96000000,37.5,manual),
+    Period(1,"Pro",20,25,32000000,82,manual),
+    Period(2,"Pro Lite",10,9,15000000,72,manual),
+    Period(3,"Pro Lite",10,0,0,5,manual),
+    Period(4,"Plus",1,1.15,1800000,65,manual),
+    Period(5,"Plus",1,0.85,1450000,70,manual),
+    Period(7,"Plus",1,1.05,1700000,55,manual)
+   };
+   if(gap)periods=periods.Where((p,i)=>i!=1).ToArray();
+   var costUsd=Comparison("costUsd",manual?25:-20,gap);
+   var tokens=Comparison("tokens",manual?87.5:20,gap);
+   return new{basis="Plus",periods,current=periods[0],previous=gap?null:periods[1],
+    comparison=costUsd,comparisons=new{costUsd,tokens},flags=new string[0],incomplete=false};
+  }
+  public async Task<string> BeginHistory(char key,bool refresh=true){
+   Reply(await Begin(key,62.5,refresh),key,"ok");
+   return await HistoryRequest(key);
+  }
+  public Task<string> HistoryRequest(char key,string save=null,bool force=false){
+   return Next(false,new string(key,24),true,save,force);
+  }
+  public void HistoryReply(string ticket,char key,string scenario="normal"){
+   Reply(ticket,key,"pending",62.5,scenario);
+  }
+  public void Drained(){if(pending.Count!=0)throw new Exception("unexpected quota request after completion");}
+ }
+ static async Task WeeklyNumbers(string state,string basis,string token,string amount,bool button=false,string currency="USD",string note=""){
+  // Expected labels are independent of the page's quota component. Assert
+  // both visible metrics, their common basis and the currently elected unit.
+  var code=@"(()=>{
+   const get=k=>a('pt-quota-'+k+'-weekly-0'),root=get('breakdown'),mode=get('mode'),n=get('estimate-tokens'),v=get('estimate-cost');
+   const opts=__ptSuite.options(),fx=x=>__ptMoney.formatCurrency(x,'"+currency+@"',opts.rates||{});
+   const count=(compact,exact,zh)=>opts.tokenUnit==='exact'?exact:opts.tokenUnit==='zh'?zh:compact;
+   const visible=x=>x&&x.getBoundingClientRect().width>0&&x.getBoundingClientRect().height>0;
+   return opts.currency==='"+currency+@"'&&root?.dataset.state==='"+state+@"'&&root.dataset.basis==='"+basis+@"'&&
+    visible(n)&&visible(v)&&root.contains(n)&&root.contains(v)&&n.textContent.trim()===("+token+@")&&v.textContent.trim()===("+amount+@")&&
+    (mode?.tagName==='BUTTON')==="+(button?"true":"false")+@"&&
+    (!root.dataset.basis||mode?.textContent.trim()===(root.dataset.state==='usage'?'本周已用':'满额估算'))&&
+    (!'"+note+@"'||(n.title+' '+v.title).includes('"+note+@"'))&&a('pt-quota-plan')?.textContent.trim()==='Pro Max'&&
+    a('pt-quota-dashboard')?.querySelectorAll('.pt-local-period').length===1;
+  })()";
+  await Wait(code,"weekly "+state+" "+basis+" "+currency+" "+token+" "+amount);
+ }
+ static async Task WeeklyCurrency(string currency){
+  await Js("a('agy-tab-5').click()");
+  await Wait("!!a('agy-settings-cat-features')","currency preferences for weekly numbers");
+  await Js("a('agy-settings-cat-features').click()");
+  await HaloChoice("pt-option-currency","currency",currency);
+ }
+ static async Task WeeklyBreakdown(){
+  const string usage="count('36M','36,000,000','3600万')",estimate="'≈'+count('96M','96,000,000','9600万')";
+  const string toggle="a('pt-quota-mode-weekly-0').click()";
+  using(var replay=new QuotaReplay()){
+   string late=await replay.Begin('a');
+   await WeeklyNumbers("loading","","'统计中…'","'计价中…'");
+   replay.Reply(await replay.Begin('b'),'b',"ok");
+   await WeeklyNumbers("estimate","full",estimate,"'≈'+fx(50)",true);
+   replay.Reply(late,'a',"no_usage");
+   await Shot("pro-max-full-estimate");
+   await WeeklyNumbers("estimate","full",estimate,"'≈'+fx(50)",true);
+   await Js(toggle);
+   await WeeklyNumbers("usage","usage",usage,"'≈'+fx(18.75)",true);
+   await NoShortQuota("weekly complete usage");
+   await Shot("pro-max-used-this-week");
+   await Js(toggle);
+   await WeeklyNumbers("estimate","full",estimate,"'≈'+fx(50)",true);
+
+   replay.Reply(await replay.Begin('c'),'c',"partial");
+   await WeeklyNumbers("usage","usage",usage,"'部分 ≈'+fx(12.5)",true,"USD","3/4");
+   await Js(toggle);
+   await WeeklyNumbers("estimate","full",estimate,"'缺少报价'",true);
+   replay.Reply(await replay.Begin('d'),'d',"unpriced");
+   await WeeklyNumbers("usage","usage",usage,"'缺少报价'",true);
+   replay.Reply(await replay.Begin('e',99.5),'e',"below_threshold",99.5);
+   await WeeklyNumbers("usage","usage",usage,"'≈'+fx(18.75)",false,"USD","不足 1%");
+   replay.Reply(await replay.Begin('f'),'f',"stable_segment");
+   await WeeklyNumbers("estimate","segment","'≈'+count('108M','108,000,000','1.08亿')","'≈'+fx(54)",true,"USD","按稳定区间推算");
+   await Js(toggle);
+   await WeeklyNumbers("usage","usage",usage,"'≈'+fx(18.75)",true);
+   replay.Reply(await replay.Begin('0'),'0',"no_usage");
+   await WeeklyNumbers("empty","","'暂无用量'","'暂无计价'");
+
+   // A different snapshot (including a legacy reply without an identity)
+   // cannot fill this cycle. One automatic read is allowed, then a retry.
+   replay.Reply(await replay.Begin('1'),'-',"ok");
+   replay.Reply(await replay.Begin('2',62.5,false),'3',"ok");
+   await WeeklyNumbers("changed","","'记录已更新'","'待统计'",true);
+   await Js(toggle);
+   replay.Reply(await replay.Begin('4',62.5,false),'4',"error");
+   await WeeklyNumbers("error","","'读取失败'","'待统计'",true);
+   await Js(toggle);
+   replay.Reply(await replay.Begin('-',62.5,false),'-',"ok");
+   await WeeklyNumbers("estimate","full",estimate,"'≈'+fx(50)",true);
+
+   replay.Drained();
+  }
+  // Preference categories can issue their own real quota-probe requests.
+  // Keep the replay detached while changing the isolated display currency.
+  await WeeklyCurrency("CNY");
+  using(var replay=new QuotaReplay()){
+   await Js("a('agy-tab-3').click()");
+   replay.Reply(await replay.Begin('5',62.5,false),'5',"ok");
+   await WeeklyNumbers("estimate","full",estimate,"'≈'+fx(50)",true,"CNY");
+   await Js(toggle);
+   await WeeklyNumbers("usage","usage",usage,"'≈'+fx(18.75)",true,"CNY");
+   replay.Drained();
+  }
+  await WeeklyCurrency("USD");
+  Log("PASS weekly amounts, full and segment estimates, partial and missing prices, stale/changed/error recovery, USD and CNY");
+ }
+ static async Task HistoryValues(bool tokens,bool manual=false,bool previous=false){
+  const string check=@"(()=>{
+   const weekly=k=>a('pt-weekly-'+k),compact=x=>(x||'').replace(/\s/g,'');
+   const has=(k,v)=>compact(weekly(k)?.querySelector('strong')?.textContent)===compact(v);
+   const opts=__ptSuite.options(),money=x=>__ptMoney.formatCurrency(x,'USD',opts.rates||{});
+   const n=(short,exact,zh)=>opts.tokenUnit==='exact'?exact:opts.tokenUnit==='zh'?zh:short;
+   const tokens=__TOKENS__,manual=__MANUAL__,direction=manual||tokens?'increase':'decrease';
+   const box=weekly('comparison'),pct=manual?25:20;
+   if(a('pt-quota-weekly-history')?.dataset.state!=='ready'||opts.currency!=='USD'||
+      weekly('tokens')?.getAttribute('aria-pressed')!==String(tokens)||
+      weekly('costUsd')?.getAttribute('aria-pressed')!==String(!tokens)||
+      box?.dataset.direction!==direction||!compact(box.textContent).match(new RegExp('(?:^|[^\\d.])'+pct+'(?:\\.0+)?%')))return false;
+   const expected=tokens?[n('1.92M','1,920,000','192万'),n('1.6M','1,600,000','160万'),
+     n('19.2M','19,200,000','1920万'),n('38.4M','38,400,000','3840万'),n('96M','96,000,000','9600万')]:
+     (manual?[1.25,1,12.5,25,50]:[1,1.25,10,20,50]).map(money);
+   if(tokens&&__PREVIOUS__)expected.splice(2,3,n('16M','16,000,000','1600万'),n('32M','32,000,000','3200万'),n('80M','80,000,000','8000万'));
+   return ['current','previous','pro-prolite','pro-pro','pro-promax'].every((id,i)=>has(id,expected[i]));
+  })()";
+  await Wait(check.Replace("__TOKENS__",tokens?"true":"false").Replace("__MANUAL__",manual?"true":"false").Replace("__PREVIOUS__",previous?"true":"false"),
+   "normalized Plus amounts, change and all three Pro tiers "+(tokens?"tokens":manual?"manual":"USD"));
+ }
+ static async Task HistoryChart(QuotaReplay replay,bool light){
+  string keys=new JavaScriptSerializer().Serialize(new[]{7,5,4,3,2,1,0}.Select(i=>replay.Reset(i).ToString()).ToArray());
+  const string check=@"(()=>{
+   const keys=__KEYS__,light=__LIGHT__,chart=a('pt-unit-plot'),section=a('pt-quota-weekly-history');
+   if(!chart||!section||chart.tagName.toLowerCase()!=='svg'||document.documentElement.style.colorScheme!==(light?'light':'dark')||
+      (light?innerWidth>600:innerWidth<1000))return false;
+   const children=tag=>Array.from(chart.querySelectorAll('[data-testid=pt-unit-'+tag+']'));
+   const hits=children('hit'),points=children('point'),paths=children('path'),bounds=chart.getBoundingClientRect();
+   // A correctly sized plot can still clip the first digit in its separate
+   // y-axis SVG. Measure the rendered glyphs after each metric/width change.
+   const axis=section.querySelector('.pt-unit-y-axis'),ticks=Array.from(axis?.querySelectorAll('text')||[]);
+   if(!ticks.length||!ticks.every(tick=>{
+    const b=tick.getBBox(),width=Math.min(axis.width.baseVal.value,axis.getBoundingClientRect().width);
+    return tick.textContent.trim()&&b.width>0&&b.height>0&&b.x>=1&&b.x+b.width<=width;
+   }))return false;
+   if(hits.length!==7||points.length!==6||paths.length!==2||paths.some(p=>p.getTotalLength()<=0)||
+      !hits.every((el,i)=>el.dataset.key===keys[i]&&el.dataset.valid===String(i!==3)&&
+       (!i||hits[i-1].getBoundingClientRect().left<el.getBoundingClientRect().left))||
+      points.some(p=>p.dataset.key===keys[3])||bounds.width<180||bounds.height<70||bounds.left< -1||bounds.right>innerWidth+1)return false;
+   if(keys.slice().reverse().some((key,i)=>a('pt-weekly-row-'+i)?.dataset.reset!==key))return false;
+   const clean=!/fixture-only|TEST-ACCOUNT-NOT-FOR-DISPLAY|[a-f0-9]{24}|[\w.-]+@[\w.-]+/.test(section.innerText);
+   return clean&&[section,a('pt-unit-chart')].every(e=>e&&e.scrollWidth<=e.clientWidth+2);
+  })()";
+  await Wait(check.Replace("__KEYS__",keys).Replace("__LIGHT__",light?"true":"false"),
+   "seven synthetic weeks, one sample gap, one calendar gap, two SVG segments "+(light?"light narrow":"dark wide"));
+ }
+ static async Task SelectedWeek(QuotaReplay replay,int index){
+  const string check=@"(()=>{
+   const reset=__RESET__,date=ms=>{const d=new Date(ms);return [d.getFullYear(),String(d.getMonth()+1).padStart(2,'0'),String(d.getDate()).padStart(2,'0')].join('/')};
+   const selected=a('pt-weekly-selected'),hits=Array.from(a('pt-unit-plot')?.querySelectorAll('[data-testid=pt-unit-hit][aria-pressed=true]')||[]);
+   return hits.length===1&&hits[0].dataset.key===String(reset)&&selected?.dataset.reset===String(reset)&&
+    [reset,reset-604800000].some(ms=>selected.textContent.includes(date(ms)));
+  })()";
+  await Wait(check.Replace("__RESET__",replay.Reset(index).ToString()),"selected weekly date "+index);
+ }
+ static async Task ChartAction(QuotaReplay replay,int index,string action){
+  const string script=@"(()=>{
+   const el=Array.from(a('pt-unit-plot').querySelectorAll('[data-testid=pt-unit-hit]')).find(i=>i.dataset.key==='__RESET__');
+   const type='__EVENT__',r=el.getBoundingClientRect(),opts={bubbles:true,composed:true,cancelable:true,clientX:r.left+r.width/2,clientY:r.top+r.height/2};
+   if(type.startsWith('pointer'))el.dispatchEvent(new PointerEvent(type,{...opts,pointerType:'mouse'}));
+   else if(type==='click')el.dispatchEvent(new MouseEvent(type,opts));
+   else el.dispatchEvent(new KeyboardEvent('keydown',{...opts,key:type}));
+   return true;
+  })()";
+  if(await Js(script.Replace("__RESET__",replay.Reset(index).ToString()).Replace("__EVENT__",action))!="true")
+   throw new Exception("no matching chart hit target");
+ }
+ static async Task HistoryFactors(QuotaReplay replay,char key){
+  string previous=replay.Reset(1).ToString();
+  const string open="a('pt-weekly-settings').click()",apply="a('pt-weekly-apply').click()";
+  string select="(()=>{const el=a('pt-weekly-period-select');Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype,'value').set.call(el,'"+previous+"');el.dispatchEvent(new Event('change',{bubbles:true}));return true})()";
+  await Js(open);
+  await Wait("a('pt-weekly-factor-promax')?.value===''&&a('pt-weekly-period-select')?.value==='"+replay.Reset(0)+"'","unmodified defaults and current period");
+  await SetValue("a('pt-weekly-factor-promax')","0");
+  await Js(apply);
+  await Wait("a('pt-weekly-settings-panel')?.querySelector('[role=alert]')?.textContent.includes('0.01')","invalid plan factor rejected before saving");
+  replay.Drained();
+  await SetValue("a('pt-weekly-factor-promax')","40");
+  await Js(select);
+  await Wait("a('pt-weekly-period-select')?.value==='"+previous+"'","previous Pro plan selected");
+  await SetValue("a('pt-weekly-period-factor')","25");
+  await Wait("!a('pt-weekly-apply').disabled&&a('pt-weekly-factor-promax').value==='40'&&a('pt-weekly-period-factor').value==='25'","two independent factor fields");
+  await Js(apply);
+  replay.HistoryReply(await replay.HistoryRequest(key,"manual"),key,"manual");
+  await HistoryValues(false,true);
+  await Js(open);
+  await Wait("a('pt-weekly-factor-promax')?.value==='40'","reopen the saved plan factor");
+  await Js(select);
+  await Wait("a('pt-weekly-period-factor')?.value==='25'","reopen the saved previous-week factor");
+  await Js("a('pt-weekly-reset').click()");
+  await Wait("a('pt-weekly-period-factor')?.value===''&&a('pt-weekly-factor-promax')?.value===''","clear both override fields locally");
+  await Js(apply);
+  replay.HistoryReply(await replay.HistoryRequest(key,"reset"),key);
+  await HistoryValues(false);
+ }
+ static async Task WeeklyHistory(){
+  var controller=(CoreWebView2Controller)Get(panel,"controller");
+  var automatic=controller.ShouldDetectMonitorScaleChanges;
+  var scale=controller.RasterizationScale;
+  var original=Get(panel,"area");
+  var compact=original.GetType().GetMethod("Copy",flags).Invoke(original,null);
+  Set(compact,"light",true);Set(compact,"fill",Color.White);Set(compact,"accent",Color.Empty);
+  Set(compact,"w",648);Set(compact,"cw",648);Set(compact,"h",1176);Set(compact,"ch",1176);
+  const string scroll="a('pt-quota-weekly-history').scrollIntoView({block:'start',behavior:'instant'})";
+  const string retry="a('pt-weekly-retry').click()";
+  using(var replay=new QuotaReplay(true)){
+   try{
+    controller.ShouldDetectMonitorScaleChanges=false;controller.RasterizationScale=1.2;
+    await Js("a('agy-tab-3').click()");
+    string earlier=await replay.BeginHistory('8',false);
+    await Wait("a('pt-quota-weekly-history')?.dataset.state==='loading'&&a('pt-quota-breakdown-weekly-0')?.dataset.state==='estimate'","history does not block the current quota");
+    replay.HistoryReply(await replay.BeginHistory('9'),'9');
+    if(!replay.EarlierReadCancelled)throw new Exception("superseded weekly history request was not cancelled");
+    await HistoryValues(false);
+    replay.HistoryReply(earlier,'8',"gap");
+    await Js(scroll);
+    await HistoryChart(replay,false);
+    await SelectedWeek(replay,0);
+    await NoShortQuota("weekly comparison");
+    await Shot("weekly-history-reference-dark");
+    await HistoryValues(false);
+
+    await ChartAction(replay,1,"pointerover");
+    await Wait("a('pt-unit-tooltip')?.getBoundingClientRect().width>0","pointer shows the historical interval");
+    await ChartAction(replay,1,"pointerout");
+    await ChartAction(replay,1,"click");
+    await SelectedWeek(replay,1);
+    await Js("a('pt-weekly-tokens').click()");
+    await HistoryValues(true,false,true);
+    await SelectedWeek(replay,1);
+    await ChartAction(replay,1,"Home");
+    await SelectedWeek(replay,7);
+    await ChartAction(replay,7,"End");
+    await SelectedWeek(replay,0);
+    await ChartAction(replay,0,"ArrowLeft");
+    await SelectedWeek(replay,1);
+    await ChartAction(replay,1,"ArrowRight");
+    await SelectedWeek(replay,0);
+
+    await ChartAction(replay,0,"Escape");
+    await Wait("!a('pt-unit-tooltip')","dismiss chart details before compact preview");
+    ApplyHostSpot(compact);
+    await HistoryChart(replay,true);
+    await HistoryValues(true);
+    await Js(scroll);
+    await Shot("weekly-history-tokens-light-compact");
+    ApplyHostSpot(original);
+    await HistoryChart(replay,false);
+    await Js("a('pt-weekly-costUsd').click()");
+    await HistoryValues(false);
+    await Js("a('pt-weekly-ledger').querySelector('summary').click()");
+    await Wait("a('pt-weekly-ledger').open&&a('pt-weekly-row-6').getBoundingClientRect().height>0","show dated details for every observed week");
+    await Js("a('pt-weekly-row-2').click()");
+    await SelectedWeek(replay,2);
+    await Js("a('pt-weekly-row-0').click()");
+    await SelectedWeek(replay,0);
+    await Js("a('pt-weekly-ledger').querySelector('summary').click()");
+    await HistoryFactors(replay,'9');
+
+    // Do not compare against an older week just because the prior one is missing.
+    replay.HistoryReply(await replay.BeginHistory('a'),'a',"gap");
+    await Wait("a('pt-quota-weekly-history')?.dataset.state==='ready'&&a('pt-weekly-comparison')?.dataset.direction==='unknown'&&!/[0-9]%/.test(a('pt-weekly-comparison').textContent)","no invented percentage across a missing week");
+    replay.HistoryReply(await replay.BeginHistory('b'),'c');
+    await Wait("a('pt-quota-weekly-history')?.dataset.state==='changed'&&!a('pt-unit-plot')&&!!a('pt-weekly-retry')","ignore history for another snapshot");
+    await Js(retry);
+    replay.Reply(await replay.BeginHistory('d',false),'d',"error");
+    await Wait("a('pt-quota-weekly-history')?.dataset.state==='error'&&!!a('pt-weekly-retry')","history failure has an isolated retry");
+    await Js(retry);
+    replay.HistoryReply(await replay.HistoryRequest('d',null,true),'d');
+    await HistoryValues(false);
+    replay.Drained();
+   }finally{
+    ApplyHostSpot(original);
+    controller.RasterizationScale=scale;controller.ShouldDetectMonitorScaleChanges=automatic;
+   }
+  }
+  Log("PASS synthetic weekly full-capacity normalization, three Pro tiers, dated corrections, gaps, SVG navigation, themes and stale response protection");
  }
  static async Task WeeklyOptions(){
   await Js("a('agy-tab-5').click()");
@@ -860,6 +1324,8 @@ class SuiteSpec {
     panel=(IDisposable)New("CommunityPage",parent.Handle,area,key,true);
     await Wait("!!a('agy-overview-cache-hit')&&!!a('agy-tab-3')","fresh isolated index "+name);
     await WeeklyPage(false,valid,name!="weekly-unobserved",primary);
+    if(name=="weekly-only")await WeeklyBreakdown();
+    if(name=="weekly-only")await WeeklyHistory();
     if(!valid){
      await Js("a('agy-tab-5').click()");
      await Wait("!!a('agy-settings-cat-beams')","empty-period settings category");

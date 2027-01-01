@@ -461,3 +461,208 @@ function Maintenance(){
    }}))));
 }
 Object.assign(features,{files:Files,devices:Devices,exchange:Exchange,appearance:Appearance,maintenance:Maintenance});
+
+// Periods are discrete observations. Never connect values across an invalid
+// estimate, an explicitly missing week, or a long interval without samples.
+function quotaUnitPlot(points,width,lang,formatAxis,isToken=false,measuredAxis=0){
+ const day=86400000,rows=[],seen=new Set();
+ for(const p of points||[]){
+  if(!p||p.key==null||seen.has(String(p.key)))continue;
+  const at=Number.isFinite(p.start)?p.start:p.end;
+  if(!Number.isFinite(at)||!Number.isFinite(+new Date(at)))continue;
+  const key=String(p.key),valid=Number.isFinite(p.value)&&p.value>=0;
+  seen.add(key);
+  rows.push({key,at,valid,value:valid?p.value:null,label:p.label,gap:!!p.gap||!!p.flags?.includes('missing_week')});
+ }
+ rows.sort((a,b)=>a.at-b.at);
+ const values=rows.filter(p=>p.valid).map(p=>p.value);
+ if(!values.length)return null;
+ const min=Math.min(...values),max=Math.max(...values);
+ // A nonzero minimum span keeps tiny fluctuations from filling the plot.
+ const raw=Math.max((max-min)/4,(max||1)/20),power=10**Math.floor(Math.log10(raw));
+ const interval=power*([1,2,2.5,5,10].find(n=>n*power>=raw)||10);
+ const step=isToken?Math.max(1,Math.ceil(interval)):Math.max(Number.MIN_VALUE,interval);
+ let first=Math.max(0,Math.floor(min/step+1e-9)),last=Math.ceil(max/step-1e-9);
+ if(last-first<3){first=Math.max(0,first-1);last=Math.max(last+1,first+3)}
+ const height=width<420?202:226,top=14,base=height-29;
+ const y=n=>base-(n-first)*(base-top)/(last-first);
+ const ticks=[],numbers=new Intl.NumberFormat(lang,{notation:'compact',maximumSignificantDigits:4,useGrouping:false});
+ for(let i=first;i<=last;i++){
+  const value=i*step;
+  if(!Number.isFinite(value))continue;
+  // Use the cards' formatter for both the chosen Token unit and exchange rate.
+  const label=formatAxis?String(formatAxis(value)):
+   value>0&&(value<.0001||value>=1e15)?value.toExponential(2):numbers.format(value);
+  if(!ticks.length||ticks[ticks.length-1].label!==label)ticks.push({label,value,y:y(i)});
+ }
+ // Leave room for tabular digits, wide Latin capitals and currency glyphs
+ // before the SVG is mounted. Measure the actual font in the layout pass.
+ const measure=label=>20+[...label].reduce((n,c)=>n+(/[,.\s]/.test(c)?5:/[MW]/.test(c)?12:c.charCodeAt(0)>255?14:8),0);
+ // Keep exact labels whenever they fit. If a narrow viewport needs shorter
+ // ticks, shorten the entire scale together and keep the original values
+ // available on the points and in the selected-period readout.
+ const budget=Math.max(62,Math.floor(width*.45));
+ if(isToken&&ticks.some(t=>measure(t.label)>budget)){
+  const compact=new Intl.NumberFormat('en-US',{notation:'compact',maximumFractionDigits:2});
+  for(const tick of ticks){
+   const label=compact.format(tick.value);
+   tick.label=measure(label)<=budget?label:tick.value.toExponential(2).replace('e+','e');
+  }
+ }
+ const axis=Math.max(measuredAxis,...ticks.map(t=>measure(t.label)));
+ const showYear=new Date(rows[0].at).getFullYear()!==new Date(rows[rows.length-1].at).getFullYear();
+ const pad=showYear?32:22,minimum=showYear?68:50;
+ const two=n=>String(n).padStart(2,'0');
+ let slot=0;
+ rows.forEach((p,i)=>{
+  const prev=rows[i-1],d=new Date(p.at);
+  const gap=!!prev&&(p.gap||p.at-prev.at>1.45*7*day);
+  p.continuous=!!prev&&prev.valid&&p.valid&&!gap;
+  if(prev)slot+=gap?2:1;
+  p.slot=slot;
+  p.date=(showYear?two(d.getFullYear()%100)+'/':'')+two(d.getMonth()+1)+'/'+two(d.getDate());
+ });
+ const plot=Math.max(width-axis,2*pad+slot*24),segments=[];
+ let segment,xTick=-Infinity;
+ rows.forEach((p,i)=>{
+  p.x=slot?pad+(plot-2*pad)*p.slot/slot:plot/2;
+  p.y=p.valid?y(p.value/step):base;
+  if(p.valid){
+   if(!p.continuous){segment=[];segments.push(segment)}
+   segment.push(p);
+  }
+  p.tick=i===rows.length-1||(p.x-xTick>=minimum&&plot-pad-p.x>=minimum);
+  if(p.tick)xTick=p.x;
+ });
+ return {rows,axis,plot,height,top,base,ticks,segments:segments.filter(s=>s.length>1)};
+}
+function QuotaUnitChart({points,selectedKey,onSelect,unit,formatValue}){
+ const host=R.useRef(null),scroll=R.useRef(null),lang=language();
+ const [width,resize]=R.useState(480),[peek,inspect]=R.useState(null);
+ const gradient='pt-unit-'+R.useId().replace(/[^a-z0-9_-]/gi,'');
+ R.useLayoutEffect(()=>{
+  const el=host.current;
+  const measure=()=>{if(el.clientWidth>0)resize(el.clientWidth)};
+  measure();
+  const observer=new ResizeObserver(measure);observer.observe(el);
+  return ()=>observer.disconnect();
+ },[]);
+ const [measuredAxis,reserveAxis]=R.useState(0);
+ const chart=R.useMemo(()=>quotaUnitPlot(points,width,lang,formatValue,unit==='Token',measuredAxis),[points,width,lang,unit,formatValue,measuredAxis]);
+ const labels=chart?.ticks.map(t=>t.label).join('\n');
+ R.useLayoutEffect(()=>{
+  const axis=host.current?.querySelector?.('.pt-unit-y-axis');
+  if(!axis)return;
+  // SVG units match the label coordinates even under WebView zoom. Include
+  // the glyph overhang, the 9px end inset and 6px of leading clearance.
+  const measure=()=>{
+   let span=0;
+   for(const el of axis.children){
+    const bounds=el.getBBox();
+    if(bounds.width>0)span=Math.max(span,el.getComputedTextLength(),Number(el.getAttribute('x'))-bounds.x);
+   }
+   if(Number.isFinite(span)&&span>0)reserveAxis(Math.ceil(span)+15);
+  };
+  measure();
+  const observer=new ResizeObserver(measure);
+  for(const el of axis.children)observer.observe(el);
+  return ()=>observer.disconnect();
+ },[labels]);
+ const rows=chart?.rows||[],selected=rows.find(p=>p.key===String(selectedKey))||rows[rows.length-1];
+ const amounts=R.useMemo(()=>new Map(rows.filter(p=>p.valid).map(p=>[p.key,formatValue(p.value)])),[chart,formatValue]);
+ const ensure=x=>{
+  const el=scroll.current;
+  if(!el||!Number.isFinite(x))return;
+  const edge=Math.min(34,el.clientWidth/3);
+  if(x-edge<el.scrollLeft)el.scrollLeft=Math.max(0,x-edge);
+  else if(x+edge>el.scrollLeft+el.clientWidth)el.scrollLeft=x+edge-el.clientWidth;
+ };
+ R.useLayoutEffect(()=>{ensure(selected?.x)},[width,chart?.plot,selected?.key,selected?.x]);
+ const title=text('每 1 份 Plus 预计满额','Estimated full allowance per Plus unit');
+ const props={className:'pt-unit-chart','data-testid':'pt-unit-chart',ref:host,role:'group','aria-label':title+' · '+unit};
+ if(!chart)return h('div',props,h('div',{className:'pt-unit-empty','data-testid':'pt-unit-empty'},
+  text('暂无可估算的周期','No period estimates available')));
+ const {axis,plot,height,top,base,ticks,segments}=chart;
+ const hover=rows.find(p=>p.key===peek?.key),active=hover||selected;
+ const color='var(--pt-unit-color,var(--primary))';
+ const missing=text('数据不足','Insufficient data');
+ const showName=p=>p.label||p.date;
+ const showValue=p=>p.valid?amounts.get(p.key):missing;
+ const show=p=>inspect({key:p.key,offset:scroll.current?.scrollLeft||0});
+ const clear=()=>inspect(null);
+ const pick=p=>{ensure(p.x);onSelect(p.key)};
+ function navigate(e,i){
+  if(e.altKey||e.ctrlKey||e.metaKey||e.isComposing)return;
+  if(e.key==='Escape'){if(peek){e.preventDefault();e.stopPropagation();clear()}return}
+  let next=i;
+  if(e.key==='ArrowLeft')next=Math.max(0,i-1);
+  else if(e.key==='ArrowRight')next=Math.min(rows.length-1,i+1);
+  else if(e.key==='Home')next=0;
+  else if(e.key==='End')next=rows.length-1;
+  else if(e.key!=='Enter'&&e.key!==' ')return;
+  e.preventDefault();e.stopPropagation();
+  const p=rows[next];
+  ensure(p.x);
+  if(next!==i)e.currentTarget.parentNode.children[next]?.focus({preventScroll:true});
+  show(p);onSelect(p.key);
+ }
+ function tip(p){
+  const prev=rows[rows.indexOf(p)-1];
+  const delta=p.continuous&&prev.value>0?(p.value/prev.value-1)*100:null;
+  const change=Number.isFinite(delta)?(Math.abs(delta)<.05?0:delta).toFixed(1):null;
+  const trend=change>0?'up':change<0?'down':'flat';
+  const size=Math.max(1,Math.min(216,width-12)),x=axis+p.x-peek.offset;
+  const left=Math.max(6,Math.min(width-size-6,x-size/2));
+  const style={width:size,left,...(p.y>height/2?{bottom:height-p.y+12}:{top:p.y+12})};
+  const detail=change!==null?text('较上一周期 ','vs. prior period ')+(change>0?'+':'')+change+'%':
+   text('暂无相邻周期对比','No prior-period comparison');
+  return h('div',{className:'pt-unit-tooltip','data-testid':'pt-unit-tooltip',role:'tooltip',style},
+   h('div',{className:'pt-unit-tip-date'},showName(p)),
+   h('div',{className:'pt-unit-tip-value'},showValue(p)),
+   p.valid&&h('div',{className:'pt-unit-tip-delta','data-trend':trend},detail));
+ }
+ const curves=segments.map(line=>{
+  const d=line.map(({x,y},i)=>(i?'L':'M')+x.toFixed(2)+' '+y.toFixed(2)).join(' ');
+  const area=d+' V'+base+' H'+line[0].x.toFixed(2)+' Z';
+  return h('g',{key:'segment-'+line[0].key},
+   h('path',{className:'pt-unit-fill',d:area,fill:'url(#'+gradient+')',stroke:'none'}),
+   h('path',{className:'pt-unit-line','data-testid':'pt-unit-path',d,fill:'none',stroke:color,strokeWidth:2.25,strokeLinejoin:'round',strokeLinecap:'round'}));
+ });
+ const marks=rows.map(p=>{
+  const marked=p===selected||p===hover;
+  return h('g',{key:'mark-'+p.key},
+   p.tick&&h('text',{className:'pt-unit-axis',x:p.x,y:height-7,textAnchor:'middle'},p.date),
+   marked&&h('circle',{className:'pt-unit-halo',cx:p.x,cy:p.y,r:9}),
+   p.valid?h('circle',{className:'pt-unit-dot'+(p===selected?' is-selected':'')+(p===hover?' is-hovered':''),
+    'data-testid':'pt-unit-point','data-key':p.key,cx:p.x,cy:p.y,r:marked?5:3.6,fill:color,strokeWidth:1.6}):
+    h('line',{className:'pt-unit-gap',x1:p.x-4,x2:p.x+4,y1:base,y2:base,strokeWidth:2.5,strokeLinecap:'round'}));
+ });
+ const hits=rows.map((p,i)=>{
+  const left=i?(rows[i-1].x+p.x)/2:0,right=i+1<rows.length?(p.x+rows[i+1].x)/2:plot;
+  return h('rect',{key:'hit-'+p.key,role:'button',tabIndex:p===selected?0:-1,'aria-pressed':p===selected,
+   'aria-label':showName(p)+' · '+showValue(p),'data-testid':'pt-unit-hit','data-key':p.key,'data-valid':String(p.valid),
+   className:'pt-unit-hit',x:left,y:1,width:right-left,height:height-2,fill:'transparent',
+   onPointerEnter:e=>{if(e.pointerType!=='touch')show(p)},onPointerLeave:clear,
+   onFocus:()=>show(p),onBlur:clear,onClick:()=>pick(p),onKeyDown:e=>navigate(e,i)});
+ });
+ return h('div',props,
+  h('div',{className:'pt-unit-note'},text('按周期起始日','Period start')+
+   (rows.length===1?' · '+text('仅 1 个周期','One period'):rows.some((p,i)=>i&&!p.continuous)?' · '+text('缺少数据的周期不连线','Gaps indicate missing data'):'')),
+  h('div',{className:'pt-unit-stage'},
+   h('svg',{className:'pt-unit-y-axis',width:axis,height,'aria-hidden':true},
+    ...ticks.map((t,i)=>h('text',{className:'pt-unit-axis',key:'axis-'+i,x:axis-9,y:t.y+4,textAnchor:'end'},t.label))),
+   h('div',{className:'pt-unit-scroll',ref:scroll,onScroll:e=>{if(peek&&Math.abs(peek.offset-e.currentTarget.scrollLeft)>1)clear()}},
+    h('svg',{width:plot,height,viewBox:'0 0 '+plot+' '+height,style:{width:plot,maxWidth:'none'},className:'pt-unit-plot',
+     'data-testid':'pt-unit-plot',role:'group','aria-label':title},
+     h('defs',null,h('linearGradient',{id:gradient,x1:'0%',x2:'0%',y1:'0%',y2:'100%'},
+      h('stop',{offset:'0%',stopColor:color,stopOpacity:.2}),h('stop',{offset:'100%',stopColor:color,stopOpacity:.015}))),
+     // A segment and its first mark share a period. Isolate the lists so
+     // changing the grid cannot leave stale paths after a metric switch.
+     h('g',{'aria-hidden':true},
+      h('g',{key:'grid'},...ticks.map((t,i)=>h('line',{key:'grid-'+i,className:'pt-unit-grid',x1:0,y1:t.y,x2:plot,y2:t.y}))),
+      h('g',{key:'segments'},...curves),
+      h('line',{key:'guide',className:'pt-unit-guide',x1:active.x,x2:active.x,y1:top,y2:base}),
+      h('g',{key:'marks'},...marks)),
+     h('g',null,...hits))),
+   hover&&tip(hover)));
+}
