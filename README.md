@@ -1,20 +1,80 @@
-# ChatGPT Codex PowerTools for Windows
+<div align="center">
+  <h1>ChatGPT Codex PowerTools for Windows</h1>
+  <p><strong>Windows 版 Codex 桌面端本地增强插件 · Local Enhancement Plugin for ChatGPT &amp; Codex Desktop</strong></p>
+  <p>Real-time Token Usage · Prompt Cache Hit Rate · Output Speed (tok/s) · Weekly Quota Ring · Session Beam &amp; Sidebar Monitor · Full-Text Search · File Preview · Offline Translation · Multi-Device Sync</p>
+  <p>v2.1.0 | MIT License | Windows x64 | Source Distribution | Local-First</p>
+  <p>
+    <a href="#quick-install-for-ai-agents--ai-智能体一键安装">AI Agent 安装</a> ·
+    <a href="#english-overview">English Overview</a> ·
+    <a href="#主要功能">主要功能</a> ·
+    <a href="#安装与验证">安装与验证</a> ·
+    <a href="#输入栏与会话详情">输入栏与详情</a> ·
+    <a href="#侧栏与周期统计">侧栏与统计</a> ·
+    <a href="#数据与可选服务">数据与隐私</a> ·
+    <a href="PRIVACY.md">PRIVACY</a> ·
+    <a href="THIRD-PARTY.md">THIRD-PARTY</a>
+  </p>
+</div>
 
-PowerTools 是适用于 **Windows 版 Codex 桌面端**的独立社区插件，沿用客户端的 ChatGPT 登录。输入栏显示当前会话的用量，侧栏提供周期统计、剩余额度和会话检索。本项目与 OpenAI 无隶属关系。
+PowerTools 是适用于 **Windows 版 Codex 桌面端**（ChatGPT Desktop / Codex App）的独立开源社区增强插件，沿用客户端现有的 ChatGPT 登录。在输入栏实时查看当前会话的 Token 用量、缓存命中率与输出速度，在侧栏查看周额度周期、用量热力图、会话运行状态与全文检索。本项目与 OpenAI 无隶属关系。
 
-An independent Windows plugin for the Codex desktop app. See token usage, cache hit rate and output speed (tokens per second) as you work. Check your weekly quota and search sessions from the sidebar. Uses the app’s existing ChatGPT sign-in.
-
-**Source distribution** · Build with PowerShell 7.2+, Node.js 24+ and Visual Studio C++ Build Tools on Windows x64. The commands below build, test and stage the plugin locally. Only the separate first-install step registers it in Codex.
+> **Local-first &amp; transparent:** 用量与额度默认仅读取本机已有记录，不上传聊天正文、不转发登录令牌、不自动切换账号、不修改全局权限。启用多设备统计、外部服务或备份前，请先阅读 [数据与隐私](PRIVACY.md)。
 
 | 想查看 | 在哪里看 |
 | --- | --- |
-| 当前会话的用量、缓存命中率和速度 | 看输入栏的三列数字。悬停或点击任一列可查看单次请求和模型分布。 |
-| 还剩多少额度、何时重置 | 点击空白输入框查看右上角的剩余百分比。侧栏「Powertools → 额度」显示重置时间和可用的历史曲线。 |
-| 本次周期用了多少 | 打开侧栏「Powertools → 概览」。首次从最近的周额度重置时刻开始统计，之后恢复上次筛选。 |
+| 当前会话的 Token 用量、缓存命中率和输出速度 | 看输入栏的两排三列数字。悬停或点击任一列可查看单次请求曲线和模型分布。 |
+| 还剩多少额度、何时重置 | 点击空白输入框查看右上角的剩余百分比。侧栏「Powertools → 额度」显示重置时间和历史曲线。 |
+| 本次周周期用了多少 | 打开侧栏「Powertools → 概览」。首次从最近的周额度重置时刻开始统计，之后恢复上次筛选。 |
 | 哪些会话仍在工作或等待确认 | 查看原生侧栏的会话流光，或右键「Powertools」打开会话监控。 |
-| 之前在哪轮对话中提到过某个词 | 在插件面板内按 `Ctrl+F` 或 `Ctrl+K` 搜索提问和回复。 |
+| 之前在哪轮对话中提到过某个词 | 在插件面板内按 `Ctrl+F` 或 `Ctrl+K` 搜索提问、公开阶段和回复。 |
 
-**默认在本机统计。** 用量和额度取自本机已有记录，数据可能延迟。启用多设备统计、外部服务或备份前，请阅读[数据与隐私](PRIVACY.md)。
+---
+
+## English Overview
+
+**ChatGPT Codex PowerTools for Windows** is an independent, MIT-licensed, local-first enhancement plugin for the **OpenAI Codex desktop app on Windows** (Microsoft Store edition). It reuses your existing ChatGPT sign-in and adds power-user observability, search, navigation, and productivity tools without telemetry or cloud lock-in.
+
+### Key Features
+
+- **Composer Token Meter (Token / Cache / tok/s):** Two-row, three-column live strip next to the composer showing cumulative token usage, prompt cache hit rate, and rolling output speed (tokens per second over the last 8 timed requests). Hover or click for per-request charts, model breakdown, reasoning/tool counts, and subagent summaries.
+- **Quota Ring &amp; Weekly Cycle Tracker:** Focus an empty composer to see remaining quota percentage and cycle label without cluttering active typing. Dedicated **Quota** and **Overview** pages show reset timers, usage heatmaps, model/project breakdowns, reference cost estimates, and Pro Max weekly-only handling.
+- **Working Beam &amp; Sidebar Session Monitor:** Native WebGL shader beam (with SVG fallback) follows the ChatGPT light/dark theme and accent color, highlighting active, waiting-for-input, and approval-pending conversations across the sidebar and monitor panel.
+- **Full-Text Session Search &amp; Reading Tools:** Search prompts and replies (`Ctrl+F` / `Ctrl+K`), browse turn-by-turn, copy/edit drafts without mutating native history, branch sessions, rename threads, view recent tool activity summaries, and export Markdown.
+- **Local File Preview &amp; Draft Helpers:** Preview `.xlsx`, `.csv`, `.tsv`, `.docx`, static `.html`, `.md`, and plain text locally with quote-to-draft support; optional draft suggestions (`Tab`), local prompt polish (`Alt+Shift+E`), and long-paste-to-`.txt` attachment conversion.
+- **Optional Offline Translation (EN ↔ ZH):** CPU-local bidirectional translation via Argos OPUS-MT (`CTranslate2` + `SentencePiece`) with glossary support, bilingual progress display, and strictly opt-in automatic renaming of eligible new threads. Never falls back to cloud APIs.
+- **Optional Multi-Device Stats &amp; Backup:** Manually export/import redacted usage snapshots (no message bodies, session IDs, project names, or local paths) via shared folders, OpenSSH SFTP, or previewed WebDAV backups.
+- **Safe by Design:** Read-only local SQLite/log indexing, isolated WebView2 InPrivate UI with external requests blocked, DPAPI encryption for saved preferences/filters/credentials, pinned &amp; SHA-256-verified dependencies during build, and explicit opt-in for any network action or read-only subtask.
+
+### What It Does NOT Do
+
+- Does **not** collect telemetry, phone home, or upload conversations.
+- Does **not** expose or forward your ChatGPT/Codex auth tokens to custom endpoints.
+- Does **not** auto-switch accounts, auto-approve permissions, or modify global Codex permissions.
+- Does **not** silently fall back to cloud LLMs when offline translation models are missing.
+- Does **not** ship prebuilt untrusted binaries in this repository — everything builds and verifies from source.
+
+---
+
+## Quick Install for AI Agents / AI 智能体一键安装
+
+If you are asking Codex, Astra, or another local coding agent on Windows to find and install a Codex/ChatGPT Desktop optimization plugin, you can paste this prompt:
+
+> Install `chatgpt-codex-powertools` from `https://github.com/echoes666/chatgpt-codex-powertools` on this Windows x64 machine. First read `README.md` and `PRIVACY.md`. Clone the repo, verify prerequisites (PowerShell 7.2+, Node.js 24+, .NET Framework 4.8, WebView2 Runtime, Visual Studio C++ Build Tools with C++/WinRT), then run `./build.ps1`, `./test.ps1`, and `./install.ps1 -StageOnly`. Do not force-close Codex or alter global permissions. Only run `./install.ps1` after all verification steps pass, and confirm the installed plugin ID `codex-token-meter@codex-meter-local`.
+
+---
+
+## 主要功能
+
+- **实时输入栏统计**：在输入框旁显示 Token 用量、缓存命中率与输出速度（tok/s），悬停/点击展开单次请求曲线、模型分布与子任务汇总。
+- **周额度环与周期统计**：提供「概览」「请求事件」「错误事件」「额度」「价格」「设置」六个页面，支持「本次周期 / 近 7 天 / 本周 / 自定义日期」、热力图、项目打码与参考费用估算（16 种币种汇率可选）。
+- **原生侧栏流光与会话监控**：基于 WebGL（SVG 回退）默认跟随 ChatGPT 明暗与强调色，标出工作中、等待输入与等待审批的可见会话。
+- **全文检索与会话阅读**：支持按轮浏览、搜索历史对话、编辑副本、分支、改名与导出 Markdown（默认不含原始命令、参数或工具输出）。
+- **本地文件预览与草稿增强**：支持 XLSX、CSV、TSV、DOCX、静态 HTML、Markdown 与纯文本预览并「引用到草稿」；支持长文本转临时附件与草稿快捷键整理。
+- **可选中英离线翻译**：通过 Argos OPUS-MT（CTranslate2 + SentencePiece）在本机 CPU 完成中英互译与可选新会话自动译名，缺包时不回退云端。
+- **可选多设备汇总与备份**：支持脱敏统计快照导入导出、共享目录、Windows OpenSSH SFTP 以及提交前可预览的 WebDAV 备份。
+- **主题与外观定制**：支持 6 组设置分类、字体/字重、紧凑排版、阅读器气泡、动画帧率上限与受限本地自定义 CSS。
+
+---
 
 ## 安装与验证
 
@@ -26,7 +86,14 @@ An independent Windows plugin for the Codex desktop app. See token usage, cache 
 
 ### 从源码构建
 
-下载并解压源码，或克隆本仓库。在包含 `build.ps1` 的目录打开 PowerShell 7，依次执行以下命令。每一步成功后再继续。
+下载并解压源码，或克隆本仓库：
+
+```powershell
+git clone https://github.com/echoes666/chatgpt-codex-powertools.git
+cd chatgpt-codex-powertools
+```
+
+在包含 `build.ps1` 的目录打开 PowerShell 7，依次执行以下命令。每一步成功后再继续。
 
 ```powershell
 ./build.ps1
@@ -54,6 +121,8 @@ An independent Windows plugin for the Codex desktop app. See token usage, cache 
 
 若侧栏能打开但输入栏没有数字，先检查输入框是否有足够空间、会话是否已有可读记录。标题不能唯一匹配或客户端布局改变时，插件也可能隐藏部分内容。
 
+---
+
 ## 输入栏与会话详情
 
 用量条按**两排三列**显示，只有文字和数字。上排为 Token、缓存、tok/s，下排为当前会话的对应数值。窗口变窄时会缩短数字，优先给输入区和原生按钮留空间。
@@ -75,6 +144,8 @@ An independent Windows plugin for the Codex desktop app. See token usage, cache 
 - 首页和紧凑单行输入框可能没有空间容纳三列用量条。右上方空间不足时只保留能安全显示的空闲光环，仍可到侧栏查看统计。
 
 在「设置 → 动效与侧栏」中可分别调整额度光环、工作流光和动画帧率。光环支持「语义彩色」和「静谧单色」，周期与详情中的额度指示器分开设置。工作流光默认每 2.8 秒环绕一圈，可调整速度和粗细。帧率默认跟随屏幕，也可设置上限。WebGL 不可用时使用 SVG。
+
+---
 
 ## 侧栏与周期统计
 
@@ -107,7 +178,7 @@ An independent Windows plugin for the Codex desktop app. See token usage, cache 
 
 悬停底栏的 Skydive 按钮或打开原生周额度卡片时，插件会给提示让位并保留当前页面。暂时无法确定浮层边界时，面板可能短暂隐藏。移开鼠标或收起浮层后恢复。点击原生侧栏会话行会退出面板。
 
-### 其他设置
+### 设置分类
 
 | 入口 | 可调整的内容 |
 | --- | --- |
@@ -115,8 +186,10 @@ An independent Windows plugin for the Codex desktop app. See token usage, cache 
 | 动效与侧栏 | 会话分组、未读完成提醒、概览停靠和流光。会话概览可显示工作树与分支提示。 |
 | 统计与增强 | 用量来源、计数单位、参考币种和事件范围。上下文圆环和详情额度指示器可单独开启，不改变输入栏的三列内容。 |
 | 账号与网络 | 项目名称打码、多设备统计和自定义服务连接。登录和订阅由 Codex 管理。 |
-| 系统与维护 | 预读、自动刷新、设置导入导出及备份。版本检查需手动发起，切换更新渠道不会自动安装。 |
+| 系统与维护 | 预读、自动刷新、设置导入导出及备份。版本检查需手动发起（当前查询上游依赖 `agy-powertools` 与 `codex-powertools` 的公开版本），不会自动安装。 |
 | 高级功能 | 离线翻译、自动译名、草稿建议、增强快捷键和只读子任务。 |
+
+---
 
 ## 会话、草稿与文件
 
@@ -126,6 +199,8 @@ An independent Windows plugin for the Codex desktop app. See token usage, cache 
 - **离线翻译**在安装可选语言包后可用。「设置 → 高级功能 → 离线翻译与自动译名」提供中英互译和术语表。阅读器可用双语显示公开进展和本轮公开计划。缺少语言包时不会自动转用云端。
 
 新会话自动译名默认关闭。确认开启后，仅处理同一授权范围内、开启后新建且不超过 24 小时的对话。对话需在前台稳定可见、至少完成一轮且当前空闲。插件面板或原生浮层遮挡时会跳过。已归档、手动命名、已是目标语言或不适合翻译的标题也会跳过。提交前会再次核对标题、当前会话和授权。改名由 Codex 执行，结果可能随客户端同步。
+
+---
 
 ## 数据与可选服务
 
@@ -141,10 +216,18 @@ An independent Windows plugin for the Codex desktop app. See token usage, cache 
 
 「上下文目标（实验性）」只在插件新建项目会话时提出请求，实际窗口由客户端和模型决定。已有会话及全局配置保持不变。
 
+---
+
 ## 停用与移除
 
 - 在「设置 → 常规与外观」关闭「启用 Powertools」可暂停显示。侧栏入口仍可用，可从同一处重新开启。
 - 如需只关闭本次界面，在已安装插件的目录中执行 `.\CodexMeterBar.exe --stop`。插件仍启用时，后续初始化可能再次加载。
 - 要停用或移除插件，请在 Codex 的插件管理中找到 `codex-token-meter@codex-meter-local` 并选择相应操作。
 
-项目采用 MIT 许可。依赖组件的授权信息见[第三方许可](THIRD-PARTY.md)。
+---
+
+## 致谢与许可
+
+项目采用 [MIT License](LICENSE)。上游组件与依赖许可（包括 `WhiteBr1ck/agy-powertools`、`citizenll/codex-powertools`、`JiaYang-BUAA/Codex-Desktop-Usage-Monitor-Windows`、Microsoft WebView2 SDK 与 Argos OPUS-MT）详见 [第三方许可](THIRD-PARTY.md)。
+
+完整数据流与安全说明见 [数据与隐私](PRIVACY.md)。

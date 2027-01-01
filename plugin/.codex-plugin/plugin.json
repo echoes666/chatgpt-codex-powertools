@@ -1,13 +1,13 @@
 {
   "name": "codex-token-meter",
   "version": "2.1.0",
-  "description": "ChatGPT Codex PowerTools for Windows 是独立社区插件，可在 Codex 桌面端查看 Token 用量、缓存命中率、输出速度与周额度，搜索历史会话并汇总多设备用量。",
+  "description": "Local-first Windows enhancement plugin for ChatGPT & Codex Desktop: live token usage, prompt cache hit rate, output speed (tok/s), weekly quota ring, session beam monitor, full-text search, file preview, offline translation, and multi-device stats. Windows 版 Codex 桌面端本地增强插件。",
   "license": "MIT",
   "skills": "./skills/",
   "interface": {
     "displayName": "ChatGPT Codex PowerTools",
-    "shortDescription": "Windows 版 Codex 用量、缓存命中率与输出速度",
-    "longDescription": "在 Codex 输入框旁查看 Token 用量、缓存命中率和每秒输出 Token 数。打开侧栏 Powertools 查看额度周期、用量热力图、模型分布与会话检索。独立社区插件，沿用客户端的 ChatGPT 登录。",
+    "shortDescription": "Codex Desktop token usage, cache hit rate, tok/s & quota monitor (Windows)",
+    "longDescription": "Live token usage, prompt cache hit rate, and output speed (tok/s) beside the composer, plus weekly quota tracking, usage heatmaps, session beam monitor, full-text search, local file preview, and optional offline EN/ZH translation. Independent, MIT-licensed, local-first plugin using your existing ChatGPT sign-in. 在 Codex 输入框旁查看 Token 用量、缓存命中率和输出速度，侧栏提供额度周期、热力图、会话流光与全文检索。",
     "category": "Productivity",
     "brandColor": "#157A67",
     "logo": "./assets/logo.png",
