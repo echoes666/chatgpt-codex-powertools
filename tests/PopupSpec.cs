@@ -28,7 +28,154 @@ internal static class PopupTest {
  static object Area(int cw,int ch,int x,int y,int w,int h,double scale){
   var g=New("Spot");Set(g,"cw",cw);Set(g,"ch",ch);Set(g,"x",x);Set(g,"y",y);Set(g,"w",w);Set(g,"h",h);Set(g,"scale",scale);Set(g,"light",false);return g;
  }
+ static object Header(Rectangle[] controls,double z=1.25,int split=393){
+  return Call("SideGeo","PositionHeader",1472,1021,split,45,controls,74d,z,false,Color.Black,"synthetic");
+ }
+ static Rectangle HeaderBounds(object geo,Rectangle[] controls,double z){
+  if(geo==null)throw new Exception("missing available header slot at "+z);
+  var b=Get(geo,"button");
+  var bounds=new Rectangle((int)Get(b,"x"),(int)Get(b,"y"),(int)Get(b,"w"),(int)Get(b,"h"));
+  if(bounds.Left<0||bounds.Right>=(int)Get(Get(geo,"body"),"x")||bounds.Height!=(int)Math.Round(27*z)||
+     Math.Abs(bounds.Top+bounds.Height/2d-74)>.51||(double)Get(b,"scale")!=z)
+   throw new Exception("header outside the verified sidebar at "+z);
+  foreach(var control in controls){
+   if(control.Top>=bounds.Bottom||control.Bottom<=bounds.Top)continue;
+   if(bounds.Left-control.Right<4*z&&control.Left-bounds.Right<4*z)
+    throw new Exception("header intersects a measured control or its safety margin at "+z);
+  }
+  return bounds;
+ }
+ static bool CanShowHeader(object geo,int width,int height,uint dpi,long now){
+  return (bool)GeoInvoke(geo,"CanShowEntry",width,height,dpi,now);
+ }
+ static void EntryRecoveryChecks(){
+  var state=New("EntryRecovery");
+  Func<bool,int,int,uint,bool> observe=(visible,w,h,dpi)=>(bool)GeoInvoke(state,"Observe",visible,w,h,dpi);
+  Func<int,bool> current=version=>(bool)GeoInvoke(state,"Current",version);
+  Func<long,bool,int> delay=(now,busy)=>(int)GeoInvoke(state,"Delay",now,busy);
+  Action<int,bool,long> sample=(version,valid,at)=>GeoInvoke(state,"Sample",version,valid,at,at);
+  if(observe(true,1472,1021,120u)||observe(true,1472,1021,120u))throw new Exception("unchanged host requested layout work");
+  int first=(int)Get(state,"Version");
+  sample(first,true,10);
+  if(!current(first)||delay(10,false)!=-1||delay(10,true)<=0||delay(10,true)>1600)
+   throw new Exception("healthy entry must refresh during slow reads without idle polling");
+  // A short UIA gap gets exactly two prompt retries. A persistently closed
+  // sidebar falls back to ordinary polling rather than spinning.
+  sample(first,false,100);
+  if(delay(100,false)!=90||delay(189,false)!=1||delay(190,false)!=0)throw new Exception("first geometry retry deadline");
+  sample(first,false,190);
+  if(delay(190,false)!=240||delay(430,false)!=0)throw new Exception("second geometry retry deadline");
+  sample(first,false,430);
+  if(delay(430,false)!=-1)throw new Exception("unbounded retry after persistent sidebar collapse");
+  sample(first,true,470);
+  if(delay(470,false)!=-1)throw new Exception("successful header recovery kept a retry armed");
+  sample(first,false,480);
+  if(delay(480,false)!=90)throw new Exception("fresh loss did not reset the retry budget");
+  if(observe(false,0,0,0u)||current(first)||(int)Get(state,"Version")==first)
+   throw new Exception("minimization retained the old geometry generation");
+  int hidden=(int)Get(state,"Version");
+  if(current(hidden)||delay(500,false)!=-1||delay(500,true)!=-1||!observe(true,1472,1021,120u))
+   throw new Exception("minimized host was polled or restore at identical dimensions did not wake the reader");
+  int restored=(int)Get(state,"Version");
+  if(restored==hidden||current(first)||!current(restored)||delay(590,false)!=0)
+   throw new Exception("restore reused a minimized header instead of measuring immediately");
+  sample(restored,false,600);
+  sample(first,true,605);
+  if(delay(605,false)!=85)throw new Exception("late pre-minimize packet cancelled the retry");
+  if(!observe(true,1430,1021,120u)||current(restored))throw new Exception("resize accepted old coordinates");
+  int resized=(int)Get(state,"Version");
+  if(!observe(true,1430,1021,144u)||current(resized))throw new Exception("monitor change reused the old scale");
+  int moved=(int)Get(state,"Version");
+  sample(moved,true,725);sample(resized,false,730);
+  if(!current(moved)||delay(730,false)!=-1||observe(true,1430,1021,144u))
+   throw new Exception("fresh header damaged by a delayed packet or redundant wake");
+  GeoInvoke(state,"Sample",moved,true,800L,2800L);
+  if(delay(2800,true)<=0||delay(3000,true)!=0)throw new Exception("slow lookup either stalled recovery or entered a tight loop");
+  Log("Entry recovery bounded retries, independent slow read, minimize/restore, resize and DPI generations PASS");
+ }
+ static void MergedHeader(){
+  // In the combined layout the launcher strip and two navigation rows
+  // share a parent. Its 116 DIP height exceeds the legacy 72 DIP row cap.
+  const string cls="flex flex-col sidebar-navigation";
+  var group=new Rectangle(1,54,471,174);
+  var controls=new[]{new Rectangle(16,64,132,49),new Rectangle(352,67,42,43),new Rectangle(403,67,42,43),
+                     new Rectangle(13,135,432,45),new Rectangle(13,181,432,46)};
+  var qualifies=T("SideGeo").GetMethod("IsMergedHeader",flags);
+  var rectType=qualifies.GetParameters()[0].ParameterType;
+  Func<Rectangle,object> native=r=>Activator.CreateInstance(rectType,new object[]{(double)r.X,(double)r.Y,(double)r.Width,(double)r.Height});
+  Func<Rectangle,string,bool> valid=(anchor,name)=>(bool)qualifies.Invoke(null,new[]{native(group),native(anchor),(object)1.5d,name});
+  foreach(int index in new[]{1,2}){
+   var anchor=controls[index];
+   double scale=(double)Call("Locate","ScaleFor",(double)Math.Min(anchor.Width,anchor.Height),144u);
+   if(scale!=1.5||!valid(anchor,cls))throw new Exception("combined navigation header rejected a measured search/activity anchor");
+   var geo=Call("SideGeo","PositionHeader",1705,1350,group.Right,group.Top,controls,anchor.Top+anchor.Height/2d,scale,false,Color.Black,"synthetic");
+   if(geo==null)throw new Exception("combined navigation header lost first-row slot");
+   var b=Get(geo,"button");
+   var entry=new Rectangle((int)Get(b,"x"),(int)Get(b,"y"),(int)Get(b,"w"),(int)Get(b,"h"));
+   if(entry!=new Rectangle(163,68,174,40)||controls.Any(r=>r.IntersectsWith(entry))||
+      (int)Get(Get(geo,"body"),"x")!=472||!CanShowHeader(geo,1705,1350,144u,Stopwatch.GetTimestamp()))
+    throw new Exception("combined header chose a lower row or covered a native action");
+  }
+  if(valid(controls[3],cls)||valid(controls[4],cls)||valid(new Rectangle(403,135,42,43),cls)||
+     valid(new Rectangle(403,181,42,43),cls)||valid(controls[1],"flex flex-col"))
+   throw new Exception("ordinary buttons or a non-sidebar group passed as a navigation header");
+  Log("Merged 471x174 sidebar at 150%: both anchors, exact 163/68/174/40 slot and lower-row rejection PASS");
+ }
+ static void HeaderSlots(){
+  MergedHeader();
+  var controls=new[]{new Rectangle(12,56,97,36),new Rectangle(112,56,36,36),
+                     new Rectangle(292,56,36,36),new Rectangle(342,56,36,36)};
+  // The first pair has only a three-pixel gap. The real available slot
+  // starts after the extra control, not after the leftmost control.
+  var geo=Header(controls);var rect=HeaderBounds(geo,controls,1.25);
+  if(rect.Left<153||rect.Right>287||rect.Width<90)throw new Exception("125% header chose the wrong adjacent pair");
+  var unordered=new[]{controls[3],controls[1],controls[0],controls[2],controls[1],
+                     new Rectangle(120,58,18,33),new Rectangle(150,126,132,34)};
+  if(HeaderBounds(Header(unordered),unordered,1.25)!=rect)throw new Exception("duplicate, nested or reordered controls changed the entry position");
+  var extra=controls.Concat(new[]{new Rectangle(166,55,35,38)}).ToArray();
+  var shifted=HeaderBounds(Header(extra),extra,1.25);
+  if(!rect.IntersectsWith(extra[4])||shifted.Width!=30||shifted.Left<206||shifted.Right>287)
+   throw new Exception("new control did not displace the old full-width entry");
+  extra[4]=new Rectangle(166,52,35,10);
+  if(!rect.IntersectsWith(extra[4])||HeaderBounds(Header(extra),extra,1.25)!=shifted)
+   throw new Exception("vertically offset action overlapped the entry above its centerline");
+  if(Header(new[]{controls[0]})!=null||Header(new[]{controls[2],controls[3]})!=null||
+     Header(new[]{controls[0],controls[1],new Rectangle(177,56,35,36)},1.25,220)!=null||
+     Header(controls,1.25,0)!=null)throw new Exception("an unanchored, collapsed or crowded header invented a slot");
+  foreach(double z in new[]{1d,1.25d,1.5d,1.75d,2d}){
+   Func<double,int> px=value=>(int)Math.Round(value*z);
+   var a=new Rectangle(px(8),74-px(14),px(76),px(28));
+   var b=new Rectangle(px(88),a.Top,px(28),a.Height);
+   var c=new Rectangle(px(232),a.Top,px(28),a.Height);
+   var wide=new[]{a,b,c};var slot=HeaderBounds(Header(wide,z,px(290)),wide,z);
+   if(slot.Width<72*z)throw new Exception("full name lost at "+z);
+   var narrow=new[]{a,b,new Rectangle(px(164),a.Top,px(28),a.Height)};
+   var icon=HeaderBounds(Header(narrow,z,px(202)),narrow,z);
+   if(icon.Width!=px(24))throw new Exception("icon-only header not centered at "+z);
+  }
+  long now=Stopwatch.GetTimestamp();
+  Set(geo,"readStarted",now);Set(geo,"measuredDpi",120u);
+  if(!CanShowHeader(geo,1472,1021,120u,now)||CanShowHeader(geo,1471,1021,120u,now)||
+     CanShowHeader(geo,1472,1020,120u,now)||CanShowHeader(geo,1472,1021,144u,now)||
+     CanShowHeader(geo,1472,1021,120u,now+10*Stopwatch.Frequency))
+   throw new Exception("stale dimensions, monitor DPI or header age accepted");
+  // A 125% app zoom on a 150% monitor is a valid fresh measurement.
+  var fresh=Header(controls);Set(fresh,"readStarted",now);Set(fresh,"measuredDpi",144u);
+  var composer=Call("Locate","Layout",606d,1075d,973d,35d,1.25,1472,1021);
+  if(!CanShowHeader(fresh,1472,1021,144u,now)||composer==null)throw new Exception("fresh mixed DPI header or composer missing");
+  GeoInvoke(fresh,"AddOverlay",(double)rect.Right-1,(double)rect.Top,90d,60d,false);
+  if(CanShowHeader(fresh,1472,1021,144u,now)||(bool)GeoInvoke(fresh,"CoversComposer",composer))
+   throw new Exception("one-pixel header menu overlap failed or hid an unrelated three-column bar");
+  var cleared=Header(controls);Set(cleared,"readStarted",now);Set(cleared,"measuredDpi",144u);
+  if(!CanShowHeader(cleared,1472,1021,144u,now)||HeaderBounds(cleared,controls,1.25)!=rect)
+   throw new Exception("entry did not return after closing the native header menu");
+  Set(cleared,"overlayReadFailed",true);
+  if(CanShowHeader(cleared,1472,1021,144u,now))throw new Exception("unreadable native popup allowed an entry");
+  Log("Measured header slots, additional controls, five scale factors, mixed display/app DPI and menu recovery PASS");
+ }
  static void VisibilityGeometry(){
+  HeaderSlots();
+  EntryRecoveryChecks();
   if((string)Call("CommunityPage","ProxyHint","https=proxy.invalid:3128;http=second.invalid:8080")!="http://proxy.invalid:3128"||
      (string)Call("CommunityPage","ProxyHint","http://untrusted@proxy.invalid:3128")!="")throw new Exception("proxy endpoint normalization");
   var dockGeo=Call("SideGeo","Positions",1472,1021,393,45,122d,292d,74d,1.25,false,Color.Black,"sample");

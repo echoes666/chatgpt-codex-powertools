@@ -870,7 +870,27 @@ internal sealed class Strip: NativeWindow,IDisposable {
   if(activity!=null&&activity.Matches(s))return;
   DropLight();activity=new ActivityLine(s,DrawBand);activity.Start();
  }
- public void Hide(){DropLight();if(Handle!=IntPtr.Zero&&Sys.IsWindowVisible(Handle))Sys.ShowWindow(Handle,0);}
+ public void Hide(){
+  DropLight();
+  // IsWindowVisible also tests the parent. Clear our own WS_VISIBLE bit
+  // while the parent is hidden, before Windows can restore stale hit targets.
+  if(Handle!=IntPtr.Zero&&(Sys.GetWindowLong(Handle,-16)&0x10000000)!=0)Sys.ShowWindow(Handle,0);
+ }
+ // Called once per fresh, unmasked sidebar measurement. Never raise a child
+ // over another app, a native popup, or a different plugin surface.
+ internal bool NeedsRestore(Spot s){
+  if(s==null||Handle==IntPtr.Zero||passThrough||Sys.GetForegroundWindow()!=host||
+     Sys.GetParent(Handle)!=host||!Sys.IsWindowVisible(Handle))return false;
+  Sys.Box rect;var origin=Sys.Origin(host);
+  if(!Sys.GetWindowRect(Handle,out rect))return false;
+  if(Math.Abs(rect.left-origin.X-s.x)>2||Math.Abs(rect.top-origin.Y-s.y)>2||rect.Width!=s.w||rect.Height!=s.h)return true;
+  var over=Sys.WindowFromPoint(new Pt(rect.left+rect.Width/2,rect.top+rect.Height/2));
+  if(over==IntPtr.Zero||over==Handle||over==host||Sys.GetAncestor(over,2)!=host||
+     Sys.Kind(over)!="Chrome_RenderWidgetHostHWND")return false;
+  uint owner,renderer;
+  Sys.GetWindowThreadProcessId(host,out owner);Sys.GetWindowThreadProcessId(over,out renderer);
+  return owner!=0&&owner==renderer;
+ }
  public bool Display(Spot s,Bitmap bmp,bool parked=false){
   if((!Sys.Visible(host)&&!(parked&&Sys.IsIconic(host)))||!Sys.IsWindow(Handle))return false;
   {
@@ -892,12 +912,55 @@ internal sealed class Strip: NativeWindow,IDisposable {
 internal sealed class Packet {
  public SideGeo nav;
  public SideGeo confirmedNav;
- public int enabledEpoch;
+ public int enabledEpoch,entryVersion;
  public Spot spot;
  public Values data;
  public long arrived;
  public int titleProbe;
  public string status;
+}
+// Host state belongs to the UI thread. Only the layout worker advances the
+// retry schedule. A failed read never authorizes reuse of an old position.
+internal sealed class EntryRecovery {
+ int version,width,height;
+ uint dpi;
+ bool known;
+ volatile bool visible;
+ int sampledVersion=-1,misses;
+ long next;
+ public int Version{get{return Volatile.Read(ref version);}}
+ public bool Observe(bool shown,int w,int h,uint monitorDpi){
+  shown=shown&&w>0&&h>0;
+  bool changed=known&&(shown!=visible||shown&&(width!=w||height!=h||dpi!=monitorDpi));
+  known=true;width=w;height=h;dpi=monitorDpi;
+  if(changed)Interlocked.Increment(ref version);
+  visible=shown;
+  return changed&&shown;
+ }
+ public bool Current(int sampleVersion){return visible&&sampleVersion==Version;}
+ public void Sample(int sampleVersion,bool valid,long started,long completed){
+  if(sampleVersion!=Version)return;
+  if(sampledVersion!=sampleVersion){sampledVersion=sampleVersion;misses=0;}
+  if(valid){
+   // Budget from the start of the measurement. Leave time for the next
+   // UIA pass to complete before the 1.6 s entry deadline, without spinning.
+   long cost=Math.Max(0,completed-started);
+   misses=0;next=Math.Max(started+Math.Min(1100,1450-cost),completed+85);
+  }else{
+   misses=Math.Min(3,misses+1);
+   next=completed+(misses==1?90:misses==2?240:1200);
+  }
+ }
+ public int Delay(long now,bool duringMetrics){
+  if(!visible)return Timeout.Infinite;
+  if(sampledVersion!=Version)return 0;
+  if(!duringMetrics&&(misses==0||misses==3))return Timeout.Infinite;
+  return (int)Math.Max(0,next-now);
+ }
+ public int RegularDelay(long now,int nominal){
+  if(!visible||sampledVersion!=Version||misses!=0)return nominal;
+  return (int)Math.Min(nominal,Math.Max(85,next-now));
+ }
 }
 // Watch only the validated, visible thread list. UIA callbacks invalidate a
 // snapshot and wake the existing layout worker; no UI or disk work runs here.
@@ -1078,6 +1141,7 @@ internal sealed class BarApp : IDisposable {
  readonly AutoResetEvent wakeComposer=new AutoResetEvent(false);
  readonly AutoResetEvent wakeActivity=new AutoResetEvent(false);
  readonly ActivityWatch activity;
+ readonly EntryRecovery entry=new EntryRecovery();
  bool activityAllowed;
  volatile Packet geometry;
  readonly ComposerWatch composer;
@@ -1151,14 +1215,18 @@ internal sealed class BarApp : IDisposable {
  // chat identity of a previous statistics packet while its worker is busy.
  SideGeo ReadSidebar(int badge){
   composer.CheckFocus();
+  int version=entry.Version;
   long started=time.ElapsedMilliseconds,before=activity.Revision;
   SideGeo nav=null;
   try{
    nav=SideGeo.Read(host,navFill,false);
    if(nav!=null){navFill=nav.button.fill;var prefs=PanelPrefs.Live;if(prefs.enabled&&prefs.taskbarBadge)nav.button.badge=badge;}
   }catch{}
+  if(version!=entry.Version)nav=null;
   activity.Bind(nav,before,CanWatchActivity());
-  geometry=new Packet{nav=nav,confirmedNav=ConfirmedNavigation(nav,geometry),arrived=started};
+  bool available=nav!=null&&nav.button!=null&&nav.CanShowEntry(nav.button.cw,nav.button.ch,nav.measuredDpi,Stopwatch.GetTimestamp());
+  entry.Sample(version,available,started,time.ElapsedMilliseconds);
+  geometry=new Packet{nav=nav,confirmedNav=ConfirmedNavigation(nav,geometry),arrived=started,entryVersion=version};
   composer.CheckFocus();
   return nav;
  }
@@ -1169,7 +1237,12 @@ internal sealed class BarApp : IDisposable {
   }
   if(!geometryHint&&activity.PendingDelay!=0)return;
   var prior=geometry;
-  if(!Sys.Visible(host)){activity.Detach();return;}
+  if(!Sys.Visible(host)){
+   activity.Detach();geometry=null;
+   long now=time.ElapsedMilliseconds;
+   entry.Sample(entry.Version,false,now,now);
+   return;
+  }
   activity.BeginExtra();
   ReadSidebar(prior!=null&&prior.nav!=null?prior.nav.button.badge:0);
  }
@@ -1184,17 +1257,21 @@ internal sealed class BarApp : IDisposable {
    if(pending>=0&&left-pending<70)pending=Timeout.Infinite;
    int focusDelay=composer.FocusDelay;
    int wait=pending<0?left:Math.Min(left,pending);
+   int retry=entry.Delay(time.ElapsedMilliseconds,false);
+   // Fold the probe into the next regular read when it is already imminent.
+   if(retry>=0&&left-retry>=100)wait=Math.Min(wait,retry);
    int reason=WaitHandle.WaitAny(waiters,focusDelay<0?wait:Math.Min(wait,focusDelay));
    if(reason!=4&&reason!=WaitHandle.WaitTimeout)return reason;
    if(time.ElapsedMilliseconds>=deadline)return WaitHandle.WaitTimeout;
    composer.CheckFocus();
-   if(reason==4||activity.PendingDelay==0)RefreshActivity(false);
+   bool recover=deadline-time.ElapsedMilliseconds>=100&&entry.Delay(time.ElapsedMilliseconds,false)==0;
+   if(recover||reason==4||activity.PendingDelay==0)RefreshActivity(recover);
   }
  }
  void DuringMetrics(int epoch){
   if(stop.WaitOne(0)||!EnabledFor(epoch))throw new OperationCanceledException();
   composer.CheckFocus();
-  bool hint=wakeGeometry.WaitOne(0);
+  bool hint=wakeGeometry.WaitOne(0)||entry.Delay(time.ElapsedMilliseconds,true)==0;
   if(hint||wakeActivity.WaitOne(0)||activity.PendingDelay==0)RefreshActivity(hint);
  }
  Packet RefreshPalette(Packet current,long now){
@@ -1287,7 +1364,9 @@ internal sealed class BarApp : IDisposable {
     if(p.spot==null||!PanelPrefs.Live.composerQuotaHalo||Sys.GetForegroundWindow()!=host)composer.Detach();
     p.arrived=time.ElapsedMilliseconds;frame=p;
     if(!Sys.Visible(host)){activity.Detach();geometry=null;navPosted=false;warmTicks=0;}
-    int delay=Sys.Visible(host)?(warmTicks++<3?175:Sys.GetForegroundWindow()!=host?1600:latest!=null&&latest.busy?285:540):2200;
+    bool shown=Sys.Visible(host);
+    int delay=shown?(warmTicks++<3?175:Sys.GetForegroundWindow()!=host?1600:latest!=null&&latest.busy?285:540):2200;
+    if(shown)delay=entry.RegularDelay(time.ElapsedMilliseconds,delay);
     int reason=WaitForRead(waiters,delay);
     if(reason==0)break;
     if(reason==1)lastAt=-5000;
@@ -1330,7 +1409,7 @@ internal sealed class BarApp : IDisposable {
      activity.Suspend();
     }else if(foreground)WakeGeometry();
    }
-   if(!foreground&&focused)wakeReader.Set();
+   bool gained=!foreground&&focused;
    if(foreground&&!focused){
     composer.InvalidateFocus();
     Interlocked.Exchange(ref accentAfter,Stopwatch.GetTimestamp());
@@ -1341,10 +1420,15 @@ internal sealed class BarApp : IDisposable {
    var p=frame;long now=time.ElapsedMilliseconds;
    uint currentPid;Sys.GetWindowThreadProcessId(host,out currentPid);
    if(quit.WaitOne(0)||!Sys.IsWindow(host)||currentPid!=pid){StopWith(0);return;}
+   Sys.Box client=new Sys.Box();
+   bool visible=Sys.Visible(host)&&Sys.GetClientRect(host,out client)&&client.Width>0&&client.Height>0;
+   bool moved=entry.Observe(visible,client.Width,client.Height,visible?Sys.GetDpiForWindow(host):0);
+   if(gained)wakeReader.Set();
+   else if(moved)WakeGeometry();
    {
     bool dashboard=false;
     var measured=geometry;
-    var nav=measured!=null&&now-measured.arrived<6000?measured.nav:null;
+    var nav=measured!=null&&entry.Current(measured.entryVersion)&&now-measured.arrived<6000?measured.nav:null;
     // Popup collision uses screen geometry even if a popup changes the page
     // title. Never let a later identity check erase that collision rectangle.
     var currentSpot=p==null||!EnabledFor(p.enabledEpoch)?null:p.spot;
@@ -1364,9 +1448,7 @@ internal sealed class BarApp : IDisposable {
      if(bar!=null)bar.Hide();beam.Hide();panels.Dismiss();displayed=null;return;
     }
    }
-   Sys.Box client;
-
-   if(!prefs.enabled||p==null||!EnabledFor(p.enabledEpoch)||p.spot==null||(p.status!="ready"&&p.status!="quota-only")||now-p.arrived>5000||(!Sys.Visible(host)||!Sys.GetClientRect(host,out client)||client.Width!=p.spot.cw||client.Height!=p.spot.ch)){
+   if(!prefs.enabled||p==null||!EnabledFor(p.enabledEpoch)||p.spot==null||(p.status!="ready"&&p.status!="quota-only")||now-p.arrived>5000||!visible||client.Width!=p.spot.cw||client.Height!=p.spot.ch){
     if(bar!=null)bar.Hide();beam.Hide();panels.Dismiss();displayed=null;return;
    }
    long utcNow=DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();

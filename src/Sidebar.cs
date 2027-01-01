@@ -46,6 +46,7 @@ internal sealed class SideGeo {
  public Spot button,body;
  public bool nativePopup,buttonCovered;
  internal long readStarted;
+ internal uint measuredDpi;
  internal bool overlayReadFailed;
  List<Rect> overlays;
  bool unknownQuotaBounds;
@@ -384,7 +385,14 @@ internal sealed class SideGeo {
    if(e.ControlType!=ControlType.Menu&&e.ControlType!=ControlType.MenuItem&&!IsQuotaLabel(e.Name)){
     // Only exact launcher labels and real tooltip nodes enter this branch.
     // A disappearing hint must not mark the whole quota scan as failed.
-    try{if(e.ControlType==ControlType.ToolTip||IsSkydiveLabel(e.Name))ReadSkydive(el,pos,origin);}catch{}
+    try{
+     if(e.ControlType==ControlType.ToolTip){
+      var tip=e.BoundingRectangle;
+      if(Measurable(tip)&&!e.IsOffscreen&&Intersects(new Rect(tip.Left-origin.X,tip.Top-origin.Y,tip.Width,tip.Height),pos.button))
+       pos.AddOverlay(tip.Left-origin.X,tip.Top-origin.Y,tip.Width,tip.Height,false);
+     }
+     if(e.ControlType==ControlType.ToolTip||IsSkydiveLabel(e.Name))ReadSkydive(el,pos,origin);
+    }catch{}
     continue;
    }
    // A quota label can be a MenuItem with an empty rectangle while the
@@ -431,8 +439,174 @@ internal sealed class SideGeo {
   double ratio=Math.Min(scale,Math.Min(bw/620.0,bh/465.0));
   return new SideGeo{button=b,body=new Spot{x=sideRight,y=top,w=bw,h=bh,cw=cw,ch=ch,scale=ratio,light=light,fill=fill,titleKey=key}};
  }
+ internal bool CanShowEntry(int cw,int ch,uint dpi,long nowTicks){
+  var b=button;
+  return b!=null&&body!=null&&b.cw==cw&&b.ch==ch&&body.x>0&&body.x<cw&&
+   b.x>=0&&b.y>=0&&b.w>0&&b.h>0&&b.x+b.w<body.x&&b.y+b.h<=ch&&
+   !buttonCovered&&!UnknownOverlay&&(measuredDpi==0||measuredDpi==dpi)&&
+   (readStarted==0||nowTicks>=readStarted&&nowTicks-readStarted<=Stopwatch.Frequency*1600L/1000);
+ }
+ internal static SideGeo PositionHeader(int cw,int ch,int sideRight,int top,Rectangle[] controls,double lineY,double scale,bool light,Color fill,string key){
+  if(controls==null||controls.Length<2||controls.Length>32||!(scale>=.6&&scale<=4)||
+     !(lineY>=0&&lineY<ch)||sideRight<=0||sideRight>=cw)return null;
+  int height=(int)Math.Round(27*scale),y=(int)Math.Round(lineY-height/2.0);
+  // Every visible control intersecting the whole button band is an obstacle,
+  // including vertically offset icons. Never use space outside the anchors.
+  var row=controls.Where(r=>r.Width>0&&r.Height>0&&r.Bottom>y&&r.Top<y+height&&r.Right>0&&r.Left<sideRight)
+   .OrderBy(r=>r.Left).ToArray();
+  if(row.Length<2||row[0].Left>sideRight*.25||row[0].Top>=lineY||row[0].Bottom<=lineY)return null;
+  int edge=row[0].Right,left=0,right=0;
+  for(int i=1;i<row.Length;i++){
+   var rect=row[i];
+   if(rect.Left-edge>right-left){left=edge;right=rect.Left;}
+   edge=Math.Max(edge,rect.Right);
+  }
+  return right<=left?null:Positions(cw,ch,sideRight,top,left,right,lineY,scale,light,fill,key);
+ }
  static readonly Condition query=new AndCondition(new PropertyCondition(AutomationElement.ControlTypeProperty,ControlType.Button),
-   new OrCondition(new[]{"搜索","Search","搜尋","Search chats","搜索聊天"}.Select(s=>(Condition)new PropertyCondition(AutomationElement.NameProperty,s)).ToArray()));
+   new OrCondition(new[]{"搜索","Search","搜尋","Search chats","搜索聊天","查看活动","查看活动，有聊天需要关注",
+    "活动视图","关闭活动视图","View activity","View activity, needs attention","Activity view","Turn off activity view",
+    "查看活動","查看活動，有事項需要注意","動態檢視","關閉活動檢視","查看活動，有對話需要留意","活動檢視"}
+    .Select(s=>(Condition)new PropertyCondition(AutomationElement.NameProperty,s)).ToArray()));
+ static bool SidebarClass(string cls){
+  return cls!=null&&(cls.Contains("sidebar-navigation")||cls.Contains("sidebar-foreground"));
+ }
+ static bool ToolbarClass(string cls){
+  var tokens=" "+cls+" ";
+  return tokens.Contains(" @container/navigation-header ")||
+   tokens.Contains(" flex ")&&tokens.Contains(" items-center ")&&tokens.Contains(" gap-toolbar-action ")&&!tokens.Contains(" ms-auto ");
+ }
+ // Some builds flatten the toolbar and shortcut rows into a single group.
+ // Only a square action in its first band can identify that merged header.
+ internal static bool IsMergedHeader(Rect group,Rect anchor,double scale,string className){
+  var cls=" "+(className??"")+" ";
+  if(!Measurable(group)||!Measurable(anchor)||!(scale>=.6&&scale<=4)||
+     !cls.Contains("sidebar-navigation")||!cls.Contains(" flex ")||cls.Contains("sidebar-item")||
+     cls.Contains("threadScroller-")||group.Height<=72*scale||group.Height>180*scale)return false;
+  double center=anchor.Top+anchor.Height*.5-group.Top;
+  return center>=13*scale&&center<=28*scale&&Math.Abs(anchor.Width-anchor.Height)<=2&&
+   anchor.Width>=24*scale&&anchor.Width<=32*scale&&anchor.Left>=group.Left+group.Width*.35&&
+   anchor.Right<=group.Right+1&&anchor.Top>=group.Top-1&&anchor.Bottom<=group.Bottom+1;
+ }
+ static bool HeaderControls(AutomationElement row,Pt origin,int width,bool parked,List<Rectangle> controls,int depth,ref int budget,int bandTop,int bandBottom){
+  var tw=TreeWalker.RawViewWalker;
+  for(var node=tw.GetFirstChild(row);node!=null;node=tw.GetNextSibling(node)){
+   if(--budget<0)return false;
+   var info=node.Current;var r=info.BoundingRectangle;
+   if(r.IsEmpty||r.Width<=0||r.Height<=0||r.Bottom-origin.Y<=bandTop||
+      r.Top-origin.Y>=bandBottom||!parked&&info.IsOffscreen)continue;
+   int x=(int)Math.Floor(r.Left-origin.X),y=(int)Math.Floor(r.Top-origin.Y);
+   // Unwrap only non-interactive full-row layout containers. A right-hand
+   // action group is one occupied block, even when its buttons have gaps.
+   if(r.Width>=width*.9&&depth<2&&(info.ControlType==ControlType.Group||
+      info.ControlType==ControlType.Pane||info.ControlType==ControlType.Custom)&&
+      !info.IsKeyboardFocusable&&!(info.ClassName??"").Contains("ms-auto")){
+    int before=controls.Count;
+    if(!HeaderControls(node,origin,width,parked,controls,depth+1,ref budget,bandTop,bandBottom))return false;
+    if(controls.Count>before)continue;
+   }
+   controls.Add(new Rectangle(x,y,(int)Math.Ceiling(r.Right-origin.X)-x,(int)Math.Ceiling(r.Bottom-origin.Y)-y));
+  }
+  return true;
+ }
+ static SideGeo HeaderAt(AutomationElement anchor,Pt origin,int cw,int ch,uint dpi,Color prior,bool parked,out AutomationElement header){
+  header=null;var tw=TreeWalker.RawViewWalker;
+  var info=anchor.Current;var btn=info.BoundingRectangle;
+  var anchorClass=info.ClassName??"";
+  if(anchorClass.Contains("sidebar-item")||anchorClass.Contains("threadScroller-")||
+     anchorClass.Contains("ProseMirror")||Math.Abs(btn.Width-btn.Height)>2)return null;
+  if(!Measurable(btn)||!parked&&info.IsOffscreen||btn.Height<16||btn.Height>128||
+     btn.Left<origin.X-2||btn.Right>origin.X+cw||btn.Top<origin.Y-2||btn.Top-origin.Y>220)return null;
+  double scale=Locate.ScaleFor(Math.Min(btn.Width,btn.Height),dpi);
+  if(!(scale>=.6&&scale<=4))return null;
+  AutomationElement row=null;Rect box=Rect.Empty,column=Rect.Empty;
+  var node=tw.GetParent(anchor);
+  for(int i=0;i<7&&node!=null;i++,node=tw.GetParent(node)){
+   var a=node.Current;
+   if(a.ControlType==ControlType.Document||!parked&&a.IsOffscreen)break;
+   var r=a.BoundingRectangle;var cls=a.ClassName??"";
+   if(!Measurable(r))continue;
+   if(cls.Contains("pointer-events-none")&&cls.Contains("right-full")||cls.Contains("sidebar-item")||
+      cls.Contains("threadScroller-")||cls.Contains("ProseMirror"))return null;
+   bool left=r.Left>=origin.X-2&&r.Left-origin.X<=Math.Max(12,16*scale+2);
+   if(row==null&&left&&a.ControlType==ControlType.Group&&IsMergedHeader(r,btn,scale,cls)){
+    // Keep this exact group as the sibling anchor for ThreadScroller. Its
+    // own class is not proof of the column: require the enclosing sidebar.
+    row=node;box=r;column=Rect.Empty;continue;
+   }
+   if(left&&r.Height<=72*scale&&r.Width>=80*scale&&(row==null||ToolbarClass(cls))){
+    row=node;box=r;
+   }
+   if(left&&SidebarClass(cls)&&r.Width>=80*scale&&r.Right<=origin.X+cw){
+    column=r;if(row!=null)break;
+   }
+  }
+  if(row==null||column.IsEmpty||box.Left<column.Left-2||box.Right>column.Right+2||
+     column.Right-box.Right>24*scale||btn.Right>box.Right+2||btn.Left<box.Left-2)return null;
+  double mid=btn.Top-origin.Y+btn.Height/2;
+  if(mid-13.5*scale<box.Top-origin.Y-2||mid+13.5*scale>box.Bottom-origin.Y+2||
+     mid-(column.Top-origin.Y)>52*scale+2)return null;
+  var controls=new List<Rectangle>();int budget=32;
+  int bandHeight=(int)Math.Round(27*scale),bandTop=(int)Math.Round(mid-bandHeight/2.0);
+  if(!HeaderControls(row,origin,(int)Math.Round(box.Width),parked,controls,0,ref budget,bandTop,bandTop+bandHeight))return null;
+  var geo=PositionHeader(cw,ch,(int)Math.Round(column.Right-origin.X),Math.Max(0,(int)Math.Ceiling(box.Top-origin.Y)),
+   controls.ToArray(),mid,scale,BeamPalette.IsLight(prior),prior,"");
+  if(geo!=null){header=row;geo.measuredDpi=dpi;}
+  return geo;
+ }
+ // The Search action can be absent while the navigation header changes mode.
+ // Require the navigation root, its exact toolbar token and a real square
+ // action inside the right group. Do not traverse threads, editors or text.
+ static AutomationElement StructuralAnchor(AutomationElement parent,Pt origin,bool parked,int depth,bool inSidebar,bool toolbar,bool actions,ref int budget){
+  var tw=TreeWalker.RawViewWalker;
+  if(depth>8||budget<=0)return null;
+  for(var node=tw.GetFirstChild(parent);node!=null;node=tw.GetNextSibling(node)){
+   if(--budget<0)return null;
+   var a=node.Current;var type=a.ControlType;
+   if(type==ControlType.Document||type==ControlType.Edit||type==ControlType.Text)continue;
+   var r=a.BoundingRectangle;
+   if(!Measurable(r)||!parked&&a.IsOffscreen||r.Top-origin.Y>220||r.Bottom<=origin.Y)continue;
+   if(type==ControlType.Button){
+    if(inSidebar&&toolbar&&(actions||(" "+a.ClassName+" ").Contains(" ms-auto "))&&Math.Abs(r.Width-r.Height)<=2)return node;
+    continue;
+   }
+   var cls=a.ClassName??"";
+   if(cls.Contains("sidebar-item")||cls.Contains("threadScroller-")||cls.Contains("ProseMirror"))continue;
+   if(!toolbar&&r.Left-origin.X>72)continue;
+   bool side=inSidebar||SidebarClass(cls);
+   bool bar=toolbar||side&&ToolbarClass(cls);
+   bool right=actions||bar&&cls.Contains("ms-auto")&&cls.Contains("gap-toolbar-action");
+   var anchor=StructuralAnchor(node,origin,parked,depth+1,side,bar,right,ref budget);
+   if(anchor!=null)return anchor;
+  }
+  return null;
+ }
+ internal static SideGeo FindHeader(AutomationElement doc,Pt origin,int cw,int ch,uint dpi,Color prior,bool parked,out AutomationElement header){
+  header=null;
+  var first=doc.FindFirst(TreeScope.Descendants,query);
+  if(first!=null){
+   try{
+    var hit=HeaderAt(first,origin,cw,ch,dpi,prior,parked,out header);
+    if(hit!=null)return hit;
+   }catch(ElementNotAvailableException){}
+  }
+  int budget=38;
+  var structural=StructuralAnchor(doc,origin,parked,0,false,false,false,ref budget);
+  if(structural!=null){
+   var hit=HeaderAt(structural,origin,cw,ch,dpi,prior,parked,out header);
+   if(hit!=null)return hit;
+  }
+  if(first==null)return null;
+  int remaining=8;
+  foreach(AutomationElement candidate in doc.FindAll(TreeScope.Descendants,query)){
+   if(--remaining<0)break;
+   try{
+    var hit=HeaderAt(candidate,origin,cw,ch,dpi,prior,parked,out header);
+    if(hit!=null)return hit;
+   }catch(ElementNotAvailableException){}
+  }
+  return null;
+ }
  static readonly Condition document=new AndCondition(new PropertyCondition(AutomationElement.ControlTypeProperty,ControlType.Document),new NotCondition(new PropertyCondition(AutomationElement.NameProperty,"Powertools · Codex")));
  // Depending on whether the row owns a nested link/button, the host exposes
  // the same sidebar thread as a Button or as a Group containing its controls.
@@ -590,34 +764,19 @@ internal sealed class SideGeo {
   var area=doc.Current.BoundingRectangle;
   if(area.IsEmpty)return null;
   if(parked){origin=new Pt((int)area.Left,(int)area.Top);client.left=client.top=0;client.right=(int)area.Width;client.bottom=(int)area.Height;}
-  var search=doc.FindFirst(TreeScope.Descendants,query);
-  if(search==null)return null;
+  var dpi=Sys.GetDpiForWindow(host);
+  AutomationElement top;
+  var nav=FindHeader(doc,origin,client.Width,client.Height,dpi,prior,parked,out top);
+  if(nav==null)return null;
   var tw=TreeWalker.RawViewWalker;
-  var top=tw.GetParent(search);if(top==null)return null;
-  var box=top.Current.BoundingRectangle;var btn=search.Current.BoundingRectangle;
-  if(box.IsEmpty||btn.IsEmpty||Math.Abs(box.Left-origin.X)>12||btn.Height<16||btn.Height>128||btn.Top-origin.Y>220)return null;
-  var ancestor=top;bool sidebar=false;
-  for(int i=0;i<4&&ancestor!=null;i++,ancestor=tw.GetParent(ancestor)){
-   var cls=ancestor.Current.ClassName??"";
-   if(cls.Contains("sidebar-navigation")||cls.Contains("sidebar-foreground")){sidebar=true;break;}
-  }
-  if(!sidebar)return null;
-  double mid=btn.Top+btn.Height/2.0;
-  var row=new List<Rect>();
-  for(var n=tw.GetFirstChild(top);n!=null&&row.Count<12;n=tw.GetNextSibling(n)){
-   var b=n.Current.BoundingRectangle;
-   if(!b.IsEmpty&&b.Top<mid&&b.Bottom>mid&&b.Width>=4&&b.Width<box.Width*.91)row.Add(b);
-  }
-  row.Sort((a,b)=>a.Left.CompareTo(b.Left));
-  if(row.Count<2||row[0].Left>box.Left+box.Width*.25)return null;
-  double left=row[0].Right,right=row[1].Left,sc=Locate.ScaleFor(btn.Width,Sys.GetDpiForWindow(host));
-  if(sc<.6||sc>4||left>=right)return null;
-  Color fill=parked?prior:Sys.Sample(host,(int)(right-2*sc),(int)mid,prior);
-  bool light=fill.R*3+fill.G*6+fill.B>=1360;
-  string key=Locate.Digest(doc.Current.Name);
-  if(!parked&&(!Sys.Visible(host)||Sys.Origin(host)!=origin))return null;
-  var nav=Positions(client.Width,client.Height,(int)Math.Round(box.Right-origin.X),Math.Max(0,(int)Math.Ceiling(box.Top-origin.Y)),left-origin.X,right-origin.X,mid-origin.Y,sc,light,fill,key);
-  if(nav!=null&&!parked){
+  var b=nav.button;double sc=b.scale;
+  Color fill=parked?prior:Sys.Sample(host,origin.X+b.rightBoundary-(int)Math.Ceiling(2*sc),origin.Y+b.y+b.h/2,prior);
+  nav.body.fill=b.fill=fill;nav.body.light=b.light=BeamPalette.IsLight(fill);
+  // Conversation identity is unrelated to finding the toolbar. Only the
+  // existing dashboard scope and navigation checks consume this digest.
+  try{nav.body.titleKey=b.titleKey=Locate.Digest(doc.Current.Name);}catch{nav.body.titleKey=b.titleKey="";}
+  if(!parked&&(!Sys.Visible(host)||Sys.Origin(host)!=origin||Sys.GetDpiForWindow(host)!=dpi))return null;
+  if(!parked){
    nav.readStarted=started;
    try{
     var scroll=tw.GetParent(top).Current.BoundingRectangle;
@@ -1283,6 +1442,7 @@ internal sealed class Sidebar:IDisposable {
  Strip button,page;
  BoardView view;
  SideGeo layout;
+ SideGeo entryRefresh;
  int generation;
  bool shown,hot,drawBtn,drawPage,waiting,again;
  string request="";
@@ -1418,6 +1578,7 @@ internal sealed class Sidebar:IDisposable {
  public void Hide(){
   if(activityHost!=null)activityHost.Hide();
   if(button!=null)button.Hide();
+  drawBtn=true;
   if(shown&&layout!=null){
    suspended=true;candidateKey=null;candidateFrame=null;pendingPress=null;
    UpdatePanelMask(null,layout.body);
@@ -1437,6 +1598,9 @@ internal sealed class Sidebar:IDisposable {
  }
  void Toggle(int x,int y){
   if(layout==null||!Sys.Visible(host))return;
+  Sys.Box client;
+  if(!Sys.GetClientRect(host,out client)||!layout.CanShowEntry(client.Width,client.Height,
+      Sys.GetDpiForWindow(host),Stopwatch.GetTimestamp()))return;
   var b=layout.button;
   bool nowQuick=Dash.QuickHit(b,x);
   if(shown){bool same=nowQuick==quick&&(community==null||!community.ToolOnly);Close();if(same)return;}
@@ -1495,6 +1659,18 @@ internal sealed class Sidebar:IDisposable {
   if(shown&&community!=null&&community.CloseRequested)Close();
   if(current==null||!Sys.Visible(host)){Hide();return false;}
   Sys.Box client;if(!Sys.GetClientRect(host,out client)||current.button.cw!=client.Width||current.button.ch!=client.Height){Hide();return false;}
+  uint dpi=Sys.GetDpiForWindow(host);long now=Stopwatch.GetTimestamp();
+  bool entry=current.CanShowEntry(client.Width,client.Height,dpi,now);
+  bool newFrame=!Object.ReferenceEquals(layout,current);
+  if(!entry&&(current.measuredDpi!=0&&current.measuredDpi!=dpi||current.readStarted>0&&
+     (current.readStarted>now||now-current.readStarted>Stopwatch.Frequency*1600L/1000))){
+   if(!Object.ReferenceEquals(entryRefresh,current)){
+    entryRefresh=current;
+    if(GeometryHint!=null)GeometryHint();
+   }
+   Hide();return false;
+  }
+  entryRefresh=null;
   if(suspended){suspended=false;leftDown=(GetAsyncKeyState(1)&0x8000)!=0;drawBtn=true;drawPage=true;}
   Pt pt=new Pt();
   bool focus=Sys.GetForegroundWindow()==host&&GetCursorPos(out pt);
@@ -1527,12 +1703,13 @@ internal sealed class Sidebar:IDisposable {
   }
   if(preferencesVersion!=PanelPrefs.Version){preferencesVersion=PanelPrefs.Version;drawBtn=drawPage=true;}
   bool over=focus&&xx>=b.x&&xx<b.x+b.w&&yy>=b.y&&yy<b.y+b.h;
-  bool near=PanelPrefs.Live.enabled&&PanelPrefs.Live.preload&&focus&&!shown&&!ProtectPopup&&xx>=b.x-35*b.scale&&xx<b.x+b.w+35*b.scale&&yy>=b.y-10*b.scale&&yy<b.y+b.h+42*b.scale;
+  bool near=entry&&PanelPrefs.Live.enabled&&PanelPrefs.Live.preload&&focus&&!shown&&!ProtectPopup&&xx>=b.x-35*b.scale&&xx<b.x+b.w+35*b.scale&&yy>=b.y-10*b.scale&&yy<b.y+b.h+42*b.scale;
   if(near&&!closeToButton)CommunityPage.Warm();
   closeToButton=near;
   if(over!=hot){hot=over;drawBtn=true;}
-  if(current.buttonCovered){button.Hide();drawBtn=true;}
-  else if(drawBtn||!Sys.IsWindowVisible(button.Handle)){
+  if(!entry){button.Hide();drawBtn=true;}
+  else if(drawBtn||!Sys.IsWindowVisible(button.Handle)||
+          newFrame&&focus&&!ProtectPopup&&!current.nativePopup&&button.NeedsRestore(b)){
    using(var bmp=Dash.Button(b,shown,hot))if(!button.Display(b,bmp)){button.Hide();if(activityHost!=null)activityHost.Hide();return false;}
    drawBtn=false;
   }
