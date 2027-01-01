@@ -4,6 +4,7 @@ using System;
 using System.IO;
 using System.Text;
 using System.Linq;
+using System.Globalization;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
@@ -35,20 +36,268 @@ internal sealed class BoardData {
  public BoardStats[] models{get;set;} public string[] names{get;set;} public BoardStats[] series{get;set;}
  public UsageCell[] heat{get;set;} public string[] ticks{get;set;} public Entry[] rows{get;set;} public int page{get;set;} public int pages{get;set;} public int events{get;set;}
 }
+// Only physical rectangles and display state cross the effect boundary.
+// Thread identifiers, names and accessible text are deliberately absent.
+internal sealed class ActivityRow {
+ public int x{get;set;} public int y{get;set;} public int w{get;set;} public int h{get;set;}
+ public string state{get;set;} public bool selected{get;set;}
+}
 internal sealed class SideGeo {
  public Spot button,body;
- public bool nativePopup,buttonCovered,composerCovered;
- public int footerTop;
+ public bool nativePopup,buttonCovered;
+ internal long readStarted;
+ internal bool overlayReadFailed;
+ List<Rect> overlays;
+ bool unknownQuotaBounds;
+ Rectangle skydiveButton,skydiveTooltip,skydiveArea;
+ int shortcutWidth;
+ internal bool SkydiveActive{get{return !skydiveArea.IsEmpty;}}
+ // The host's bottom-right pill is 36 DIP wide with an 8 DIP end inset.
+ // Its sibling is 40 DIP farther left. Use measured bounds whenever exposed.
+ Rectangle LauncherBounds(){
+  if(!skydiveButton.IsEmpty)return skydiveButton;
+  if(button==null||body==null||button.scale<=0)return Rectangle.Empty;
+  double z=button.scale;
+  return Rectangle.FromLTRB(body.x-(int)Math.Round(44*z),button.ch-(int)Math.Round(41*z),
+    body.x-(int)Math.Round(8*z),button.ch-(int)Math.Round(4*z));
+ }
+ public bool SetSkydiveButton(int x,int y,int w,int h){
+  if(button==null||body==null)return false;
+  double z=button.scale;
+  if(w<20*z||w>48*z||h<20*z||h>48*z||x<0||x+w>body.x+2*z||
+     Math.Abs(body.x-x-w*.5-26*z)>12*z||y<button.ch-60*z||y>=button.ch)return false;
+  skydiveButton=new Rectangle(x,y,w,h);return true;
+ }
+ public bool SetSkydiveTooltip(int x,int y,int w,int h){
+  skydiveTooltip=Rectangle.Empty;
+  var anchor=LauncherBounds();if(anchor.IsEmpty)return false;
+  double z=button.scale,cx=anchor.Left+anchor.Width*.5;
+  // A clipped accessibility rectangle stopping at the sidebar divider is
+  // not the tooltip. Keep the predictive hole in that case.
+  if(w<40*z||w>324*z||h<12*z||h>74*z||x+w<=body.x||x>=cx||
+     Math.Abs(x+w*.5-cx)>16*z||y+h<anchor.Top-16*z||y+h>anchor.Top+5*z)return false;
+  skydiveTooltip=new Rectangle(x,y,w,h);
+  skydiveArea=skydiveTooltip;
+  return true;
+ }
+ internal void ContinueSkydive(SideGeo previous){
+  if(previous==null||!previous.SkydiveActive||Object.ReferenceEquals(previous,this)||
+     previous.body.x!=body.x||previous.button.ch!=button.ch||previous.button.scale!=button.scale)return;
+  if(skydiveButton.IsEmpty)skydiveButton=previous.skydiveButton;
+  if(shortcutWidth==0)shortcutWidth=previous.shortcutWidth;
+  if(skydiveArea.IsEmpty)skydiveArea=previous.skydiveArea;
+ }
+ public bool UpdateSkydiveHover(int x,int y,bool inHost){
+  var anchor=LauncherBounds();
+  if(!inHost||anchor.IsEmpty){skydiveArea=Rectangle.Empty;return false;}
+  double z=button.scale,cx=anchor.Left+anchor.Width*.5,cy=anchor.Top+anchor.Height*.5;
+  double dx=(x+.5-cx)/(anchor.Width*.5),dy=(y+.5-cy)/(anchor.Height*.5);
+  bool over=anchor.Contains(x,y)&&dx*dx+dy*dy<=1;
+  if(!over&&SkydiveActive){
+   var tip=skydiveArea;tip.Inflate(OverlayPad(body),OverlayPad(body));
+   // The few pixels between the launcher and the top-side tooltip are a
+   // transit corridor, not another clickable conversation.
+   over=tip.Contains(x,y)||x>=anchor.Left&&x<anchor.Right&&y>=tip.Bottom&&y<cy;
+  }
+  if(!over){skydiveArea=Rectangle.Empty;return false;}
+  if(!skydiveTooltip.IsEmpty)skydiveArea=skydiveTooltip;
+  else if(skydiveArea.IsEmpty){
+   // Cover the localized caption before its delayed popup enters UIA.
+   // A measured shortcut adds just its own width to the centered capsule.
+   int half=(int)Math.Ceiling(54*z+shortcutWidth*.5);
+   skydiveArea=Rectangle.FromLTRB((int)Math.Floor(cx)-half,anchor.Top-(int)Math.Ceiling(33*z),
+    (int)Math.Ceiling(cx)+half,anchor.Top-(int)Math.Floor(2*z));
+  }
+  return true;
+ }
+ List<Rectangle> navigation,navigationActions;
+ List<Pt> navigationEditors;
+ internal AutomationElement activityScroller;
+ internal volatile bool activityInvalidated;
+ internal long activitySampled;
+ bool collectActivity;
+ static readonly ActivityRow[] noActivity=new ActivityRow[0];
+ List<ActivityRow> activityCandidates,activityIndicators;
+ ActivityRow[] activityResult;
+ internal static bool IsHighlightedThread(string className){
+  // The conditional emphasis token is applied to the active thread. The
+  // permanent data-[...selected=true] CSS rule occurs on inactive rows too.
+  return (" "+(className??"")+" ").Contains(" [--color-text:var(--color-text-emphasis)] ");
+ }
+ public void AddActivityRow(int x,int y,int w,int h,bool selected){
+  if(button==null||body==null||button.scale<=0)return;
+  double z=button.scale;
+  int first=Math.Max(navigationTop,button.y+button.h);
+  int last=footerTop>0?footerTop:button.ch-(int)Math.Ceiling(46*z);
+  if(x<0||y<first||w<body.x*.55||h<16*z||h>66*z||x>body.x-w||y>last-h)return;
+  if(activityCandidates==null)activityCandidates=new List<ActivityRow>();
+  foreach(var row in activityCandidates){
+   if(row.x==x&&row.y==y&&row.w==w&&row.h==h){
+    row.selected|=selected;activityResult=null;return;
+   }
+  }
+  activityCandidates.Add(new ActivityRow{x=x,y=y,w=w,h=h,selected=selected});
+  activityResult=null;
+ }
+ public void AddActivityMarker(int x,int y,int w,int h,string state){
+  if(button==null||body==null||button.scale<=0)return;
+  double z=button.scale;
+  if(w<6*z||w>36*z||h<6*z||h>30*z||x<0||y<0||x>body.x-w||y>button.ch-h)return;
+  if(activityIndicators==null)activityIndicators=new List<ActivityRow>();
+  activityIndicators.Add(new ActivityRow{x=x,y=y,w=w,h=h,state=state=="running"||state=="approval"?state:""});
+  activityResult=null;
+ }
+ bool ActivityBlocked{
+  get{return activityInvalidated||nativePopup||buttonCovered||UnknownOverlay||SkydiveActive||overlays!=null&&overlays.Count!=0;}
+ }
+ public ActivityRow[] ActivityRows(){
+  if(ActivityBlocked||activityCandidates==null||activityIndicators==null)return noActivity;
+  if(activityResult!=null)return activityResult;
+  double z=button.scale;
+  var result=new List<ActivityRow>();
+  foreach(var row in activityCandidates){
+   var box=new Rectangle(row.x,row.y,row.w,row.h);
+   if(navigationEditors!=null&&navigationEditors.Any(p=>box.Contains(p)))continue;
+   // Never infer membership from tree order or from a row's selection.
+   // Reject overlapping row bounds while the native list is being moved.
+   if(activityCandidates.Any(other=>!Object.ReferenceEquals(row,other)&&
+      box.IntersectsWith(new Rectangle(other.x,other.y,other.w,other.h))))continue;
+   string state=null;
+   foreach(var mark in activityIndicators){
+    double cx=mark.x+mark.w*.5,cy=mark.y+mark.h*.5;
+    if(cx<box.Right-56*z||cx>=box.Right||cx<box.Left+box.Width*.5||
+       mark.y<box.Top-1||mark.y+mark.h>box.Bottom+1||Math.Abs(cy-(box.Top+box.Height*.5))>4*z)continue;
+    if(mark.state==""||state!=null&&state!=mark.state){state=null;break;}
+    state=mark.state;
+   }
+   if(state!=null)result.Add(new ActivityRow{x=row.x,y=row.y,w=row.w,h=row.h,state=state,selected=row.selected});
+  }
+  return activityResult=result.ToArray();
+ }
+ internal bool FreshActivity(long now){
+  return !ActivityBlocked&&activitySampled>0&&now>=activitySampled&&now-activitySampled<=Stopwatch.Frequency*850L/1000;
+ }
+ internal void BindComposerAccent(IntPtr host,Spot composer,bool focused,long nowTicks){
+  if(button==null||body==null)return;
+  // The composer owns the calibrated color sample and its original timestamp.
+  // A new sidebar layout or an inherited input color is not a new sample.
+  var accent=Color.Empty;
+  long ageLimit=Stopwatch.Frequency*1600L/1000;
+  if(focused&&host!=IntPtr.Zero&&composer!=null&&composer.accentOwner==host&&
+     composer.accentSampled>0&&nowTicks>=composer.accentSampled&&nowTicks-composer.accentSampled<=ageLimit&&
+     (readStarted==0||readStarted<=nowTicks&&nowTicks-readStarted<=ageLimit)&&
+     !nativePopup&&!buttonCovered&&!UnknownOverlay&&!composer.frameOnly&&!composer.frameCovered&&
+     !String.IsNullOrEmpty(button.titleKey)&&composer.titleKey==button.titleKey&&
+     composer.cw==button.cw&&composer.ch==button.ch&&composer.light==button.light&&
+     !composer.accent.IsEmpty&&composer.accent.A==255)
+   accent=composer.accent;
+  // CommunityPage keeps the previous area for comparison. Replace snapshots
+  // on color changes so the monitor and the row effects both see this update.
+  // Keep the sidebar's native light/dark fill for the neutral fallback.
+  if(button.accent!=accent){var next=button.Copy();next.accent=accent;button=next;}
+  if(body.accent!=accent){var next=body.Copy();next.accent=accent;body=next;}
+ }
+ public int footerTop,navigationTop;
+ public void AddNavigationRow(int x,int y,int w,int h){
+  if(w<=0||h<=0)return;
+  if(navigation==null)navigation=new List<Rectangle>();
+  navigation.Add(new Rectangle(x,y,w,h));
+ }
+ public void AddNavigationAction(int x,int y,int w,int h){
+  if(w<=0||h<=0)return;
+  if(navigationActions==null)navigationActions=new List<Rectangle>();
+  navigationActions.Add(new Rectangle(x,y,w,h));
+ }
+ internal void AddNavigationEditor(int x,int y){
+  if(navigationEditors==null)navigationEditors=new List<Pt>();
+  navigationEditors.Add(new Pt(x,y));
+  activityResult=null;
+ }
+ internal Rectangle NavigationAt(int x,int y){
+  if(navigation==null)return Rectangle.Empty;
+  if(navigationActions!=null)foreach(var action in navigationActions)if(action.Contains(x,y))return Rectangle.Empty;
+  foreach(var row in navigation)if(row.Contains(x,y)){
+   // A thread being renamed retains its outer row class. Exclude that
+   // entire row while an inline title editor is visible inside it.
+   if(navigationEditors!=null)foreach(var center in navigationEditors)
+    if(row.Contains(center))return Rectangle.Empty;
+   return row;
+  }
+  return Rectangle.Empty;
+ }
+ bool UnknownOverlay{get{return overlayReadFailed||unknownQuotaBounds||(nativePopup&&(overlays==null||overlays.Count==0));}}
+ int OverlayPad(Spot fallback){
+  var b=button??fallback;
+  return Math.Max(1,(int)Math.Ceiling(2*(b==null?1:b.scale)));
+ }
+ public bool InNativeOverlay(int x,int y){
+  if(UnknownOverlay)return true;
+  int pad=OverlayPad(body);
+  if(SkydiveActive){var tip=skydiveArea;tip.Inflate(pad,pad);if(tip.Contains(x,y))return true;}
+  if(overlays!=null)foreach(var r in overlays)
+   if(x>=Math.Floor(r.Left)-pad&&x<Math.Ceiling(r.Right)+pad&&
+      y>=Math.Floor(r.Top)-pad&&y<Math.Ceiling(r.Bottom)+pad)return true;
+  return false;
+ }
+ public static bool ShouldCloseForNavigation(SideGeo layout,int x,int y,bool inHost,bool wasDown,bool isDown,bool ownPanel){
+  if(layout==null||layout.button==null||layout.body==null||!inHost||wasDown||!isDown||ownPanel||layout.navigation==null)return false;
+  var b=layout.button;
+  int top=layout.navigationTop>0?layout.navigationTop:b.y+b.h;
+  int bottom=layout.footerTop>0?layout.footerTop:b.ch-(int)Math.Ceiling(46*b.scale);
+  if(x<0||x>=layout.body.x||y<top||y>=bottom||layout.InNativeOverlay(x,y))return false;
+  if(x>=b.x&&x<b.x+b.w&&y>=b.y&&y<b.y+b.h)return false;
+  return !layout.NavigationAt(x,y).IsEmpty;
+ }
+ // Return client-physical holes in panel-local pixels. null means a native
+ // popup is known to exist, but its enclosing rectangle isn't reliable yet.
+ public Rectangle[] PanelExclusions(Spot pane){
+  if(UnknownOverlay)return null;
+  if(pane==null||!SkydiveActive&&(overlays==null||overlays.Count==0))return new Rectangle[0];
+  int pad=OverlayPad(pane);
+  var holes=new List<Rectangle>();
+  if(SkydiveActive){
+   var cut=skydiveArea;cut.Inflate(pad,pad);
+   cut.Intersect(new Rectangle(pane.x,pane.y,pane.w,pane.h));
+   if(cut.Width>0&&cut.Height>0){cut.Offset(-pane.x,-pane.y);holes.Add(cut);}
+  }
+  if(overlays!=null)foreach(var r in overlays){
+   if(!Intersects(r,pane))continue;
+   var cut=Rectangle.FromLTRB(Math.Max(0,(int)Math.Floor(r.Left)-pane.x-pad),
+    Math.Max(0,(int)Math.Floor(r.Top)-pane.y-pad),
+    Math.Min(pane.w,(int)Math.Ceiling(r.Right)-pane.x+pad),
+    Math.Min(pane.h,(int)Math.Ceiling(r.Bottom)-pane.y+pad));
+   if(cut.Width>0&&cut.Height>0&&!holes.Contains(cut))holes.Add(cut);
+  }
+  return holes.ToArray();
+ }
  public static bool ReserveForHost(SideGeo layout,int x,int y,bool inHost){
   if(layout==null)return false;
-  if(layout.nativePopup)return true;
-  if(!inHost||x<0||y<0||x>=layout.button.cw||y>=layout.button.ch)return false;
+  if(layout.nativePopup||layout.UnknownOverlay||layout.SkydiveActive)return true;
+  return InAccountArea(layout,x,y,inHost);
+ }
+ public static bool InAccountArea(SideGeo layout,int x,int y,bool inHost){
+  if(!inHost||layout==null||layout.button==null||layout.body==null||x<0||y<0||x>=layout.button.cw||y>=layout.button.ch)return false;
   var b=layout.button;
   return x<layout.body.x&&y>=(layout.footerTop>0?layout.footerTop:b.ch-Math.Ceiling(46*b.scale));
  }
+ static readonly string[] launcherNames={
+  "Open Skydive","Hide Skydive","Stop Skydive","Show Skydive","Close Skydive",
+  "打开 Skydive","隐藏 Skydive","停止 Skydive","显示 Skydive","关闭 Skydive",
+  "開啟 Skydive","隱藏 Skydive","顯示 Skydive","關閉 Skydive"
+ };
+ public static bool IsSkydiveLabel(string name){
+  if(String.IsNullOrWhiteSpace(name))return false;
+  string label=name.Trim().Replace(" ","");
+  return launcherNames.Any(n=>String.Equals(n.Replace(" ",""),label,StringComparison.OrdinalIgnoreCase));
+ }
+ static readonly Condition launcherLabel=new OrCondition(launcherNames
+  .SelectMany(n=>n[0]>127?new[]{n,n.Replace(" ","")}:new[]{n})
+  .Select(n=>(Condition)new PropertyCondition(AutomationElement.NameProperty,n,PropertyConditionFlags.IgnoreCase)).ToArray());
  static readonly Condition usageMenu=new OrCondition(
   new PropertyCondition(AutomationElement.ControlTypeProperty,ControlType.Menu),
   new PropertyCondition(AutomationElement.ControlTypeProperty,ControlType.MenuItem),
+  new PropertyCondition(AutomationElement.ControlTypeProperty,ControlType.ToolTip),
+  launcherLabel,
   new PropertyCondition(AutomationElement.NameProperty,"管理用量"),
   new PropertyCondition(AutomationElement.NameProperty,"Manage usage"),
   new PropertyCondition(AutomationElement.NameProperty,"每周限额"),
@@ -56,20 +305,104 @@ internal sealed class SideGeo {
  public static bool CanCoverApp(int bodyTop,double top,double bottom,bool menuBarItem){
   return !menuBarItem&&bottom>bodyTop+1&&top<bottom;
  }
- static bool FromOrdinaryContent(AutomationElement el,AutomationElement doc){
+ static bool Intersects(Rect r,Spot s){
+  return s!=null&&r.Left<s.x+s.w&&r.Right>s.x&&r.Top<s.y+s.h&&r.Bottom>s.y;
+ }
+ // Store actual client rectangles. The composer can move when the Git pill is omitted.
+ public void AddOverlay(double left,double top,double width,double height,bool quota){
+  if(!(width>=2&&height>=2)||Double.IsNaN(left+top+width+height)||Double.IsInfinity(left+top+width+height)){
+   if(quota)unknownQuotaBounds=true;return;
+  }
+  var rect=new Rect(left,top,width,height);
+  if(overlays==null)overlays=new List<Rect>();
+  overlays.Add(rect);
+  if(Intersects(rect,button))buttonCovered=true;
+ }
+ public bool CoversComposer(Spot bar){
+  if(bar==null)return false;
+  if(UnknownOverlay)return true;
+  if(SkydiveActive&&skydiveArea.IntersectsWith(new Rectangle(bar.x,bar.y,bar.w,bar.h)))return true;
+  if(overlays!=null)foreach(var r in overlays)if(Intersects(r,bar))return true;
+  return false;
+ }
+ static bool Measurable(Rect r){
+  return !r.IsEmpty&&r.Width>=2&&r.Height>=2&&!Double.IsNaN(r.Left+r.Top+r.Width+r.Height)&&!Double.IsInfinity(r.Left+r.Top+r.Width+r.Height);
+ }
+ internal static bool IsQuotaLabel(string name){
+  return name=="每周限额"||name=="Weekly limit"||name=="管理用量"||name=="Manage usage";
+ }
+ static bool FromOrdinaryContent(AutomationElement el,AutomationElement doc,out Rect popup){
+  popup=Rect.Empty;
+  Rect label=Rect.Empty;
   for(int i=0;i<16&&el!=null;i++){
    var info=el.Current;var cls=info.ClassName??"";
-   if(info.ControlType==ControlType.Menu||info.ControlType==ControlType.ToolTip||cls.Contains("popover")||cls.Contains("Popper")||cls.Contains("floating"))return false;
+   if(i==0)label=info.BoundingRectangle;
+   bool container=info.ControlType==ControlType.Menu||info.ControlType==ControlType.ToolTip||
+    cls.IndexOf("Tooltip-",StringComparison.OrdinalIgnoreCase)>=0;
+   if((i>0||container)&&info.ControlType!=ControlType.MenuItem&&
+      (container||cls.IndexOf("popover",StringComparison.OrdinalIgnoreCase)>=0||
+       cls.IndexOf("popper",StringComparison.OrdinalIgnoreCase)>=0||cls.Contains("floating"))){
+    // Never use the text node or a single menu row as the bounds of the card.
+    var card=info.BoundingRectangle;
+    if(Measurable(card)&&(!Measurable(label)||card.Height>label.Height+1||i==0)){
+     popup=card;return false;
+    }
+   }
    if(cls.Contains("sidebar-item")||cls.Contains("thread-scroll-container")||cls.Contains("ProseMirror")||cls.Contains("sidebar-navigation")||info.ControlType==ControlType.MenuBar)return true;
    if(info.ControlType==ControlType.Document)break;
    el=TreeWalker.RawViewWalker.GetParent(el);
   }
   return false;
  }
+ static void ReadSkydive(AutomationElement el,SideGeo pos,Pt origin){
+  var info=el.Current;var r=info.BoundingRectangle;
+  if(info.ControlType==ControlType.Button){
+   if(!Measurable(r)||info.IsOffscreen)return;
+   int x=(int)Math.Floor(r.Left-origin.X),y=(int)Math.Floor(r.Top-origin.Y);
+   if(pos.SetSkydiveButton(x,y,(int)Math.Ceiling(r.Right-origin.X)-x,(int)Math.Ceiling(r.Bottom-origin.Y)-y)){
+    // Keep only the reserved width, never the key combination itself.
+    int count=(info.AcceleratorKey??"").Length;
+    if(count>0)pos.shortcutWidth=(int)Math.Ceiling(Math.Min(180,12+count*8)*pos.button.scale);
+   }
+   return;
+  }
+  // The rendered caption may be a text child of a portal. Its separate
+  // accessibility description can be 1x1, which must not replace the hole.
+  if(info.ControlType!=ControlType.ToolTip){
+   Rect layer;
+   if(FromOrdinaryContent(el,null,out layer)||!Measurable(layer))return;
+   r=layer;
+  }else if(info.IsOffscreen)return;
+  if(!Measurable(r))return;
+  int left=(int)Math.Floor(r.Left-origin.X),top=(int)Math.Floor(r.Top-origin.Y);
+  pos.SetSkydiveTooltip(left,top,(int)Math.Ceiling(r.Right-origin.X)-left,(int)Math.Ceiling(r.Bottom-origin.Y)-top);
+ }
  static bool OverlayPresent(AutomationElement doc,SideGeo pos,Pt origin){
   bool found=false;
   foreach(AutomationElement el in doc.FindAll(TreeScope.Descendants,usageMenu)){
-   var e=el.Current;var r=e.BoundingRectangle;if(r.IsEmpty||e.IsOffscreen||r.Width<2||r.Height<2)continue;
+   var e=el.Current;
+   if(e.ControlType!=ControlType.Menu&&e.ControlType!=ControlType.MenuItem&&!IsQuotaLabel(e.Name)){
+    // Only exact launcher labels and real tooltip nodes enter this branch.
+    // A disappearing hint must not mark the whole quota scan as failed.
+    try{if(e.ControlType==ControlType.ToolTip||IsSkydiveLabel(e.Name))ReadSkydive(el,pos,origin);}catch{}
+    continue;
+   }
+   // A quota label can be a MenuItem with an empty rectangle while the
+   // popover fades in. Resolve the enclosing surface before generic menu rows.
+   if(IsQuotaLabel(e.Name)){
+    Rect popup=Rect.Empty;
+    try{
+     if(FromOrdinaryContent(el,doc,out popup))continue;
+     var target=Measurable(popup)?popup:e.BoundingRectangle;
+     if(Measurable(target)&&(target.Left-origin.X>=pos.button.cw||target.Top-origin.Y>=pos.button.ch||
+        target.Bottom<=origin.Y||target.Right<=origin.X))continue;
+    }catch{popup=Rect.Empty;}
+    found=true;
+    if(!Measurable(popup))pos.AddOverlay(0,0,0,0,true);
+    else pos.AddOverlay(popup.Left-origin.X,popup.Top-origin.Y,popup.Width,popup.Height,true);
+    continue;
+   }
+   var r=e.BoundingRectangle;if(!Measurable(r)||e.IsOffscreen)continue;
    var xx=r.Left-origin.X;var yy=r.Top-origin.Y;
    if(xx>=pos.button.cw||yy>=pos.button.ch||r.Bottom<origin.Y||r.Right<origin.X)continue;
    if(e.ControlType==ControlType.Menu||e.ControlType==ControlType.MenuItem){
@@ -82,11 +415,9 @@ internal sealed class SideGeo {
     }
     if(!CanCoverApp(pos.body.y,yy,r.Bottom-origin.Y,fixedItem))continue;
     if(xx<=pos.body.x+80*pos.button.scale||yy<100*pos.button.scale)found=true;
-    if(xx<pos.button.x+pos.button.w&&xx+r.Width>pos.button.x&&yy<pos.button.y+pos.button.h&&yy+r.Height>pos.button.y)pos.buttonCovered=true;
-    if(xx+r.Width>pos.body.x&&yy+r.Height>pos.button.ch-150*pos.button.scale)pos.composerCovered=true;
+    pos.AddOverlay(xx,yy,r.Width,r.Height,false);
     continue;
    }
-   if(xx<pos.body.x+pos.button.scale*220&&yy>pos.button.ch*.36&&!FromOrdinaryContent(el,doc))found=true;
   }
   return found;
  }
@@ -94,7 +425,7 @@ internal sealed class SideGeo {
   int l=(int)Math.Ceiling(firstRight+4*scale),r=(int)Math.Floor(secondLeft-4*scale);
   int w=Math.Min((int)(116*scale),r-l),h=(int)Math.Round(27*scale),x=l+(r-l-w)/2,y=(int)Math.Round(lineY-h/2.0);
   if(w<24*scale||x<0||x+w>=sideRight||y<0||y+h>=ch||sideRight<10||cw-sideRight<300||ch-top<380)return null;
-  if(w<89*scale){w=(int)(25*scale);x=l+(r-l-w)/2;}
+  if(w<72*scale){w=Math.Min(w,(int)Math.Round(24*scale));x=l+(r-l-w)/2;}
   var b=new Spot{x=x,y=y,w=w,h=h,cw=cw,ch=ch,leftBoundary=(int)firstRight,rightBoundary=(int)secondLeft,scale=scale,light=light,fill=fill,titleKey=key};
   int bw=cw-sideRight,bh=ch-top;
   double ratio=Math.Min(scale,Math.Min(bw/620.0,bh/465.0));
@@ -103,7 +434,154 @@ internal sealed class SideGeo {
  static readonly Condition query=new AndCondition(new PropertyCondition(AutomationElement.ControlTypeProperty,ControlType.Button),
    new OrCondition(new[]{"搜索","Search","搜尋","Search chats","搜索聊天"}.Select(s=>(Condition)new PropertyCondition(AutomationElement.NameProperty,s)).ToArray()));
  static readonly Condition document=new AndCondition(new PropertyCondition(AutomationElement.ControlTypeProperty,ControlType.Document),new NotCondition(new PropertyCondition(AutomationElement.NameProperty,"Powertools · Codex")));
+ // Depending on whether the row owns a nested link/button, the host exposes
+ // the same sidebar thread as a Button or as a Group containing its controls.
+ static readonly Condition navigationElement=new OrCondition(
+  new PropertyCondition(AutomationElement.ControlTypeProperty,ControlType.Button),
+  new PropertyCondition(AutomationElement.ControlTypeProperty,ControlType.Edit),
+  new PropertyCondition(AutomationElement.ControlTypeProperty,ControlType.Group));
+ static readonly Condition activityTypes=new OrCondition(
+  new PropertyCondition(AutomationElement.ControlTypeProperty,ControlType.StatusBar),
+  new PropertyCondition(AutomationElement.ControlTypeProperty,ControlType.Image),
+  new PropertyCondition(AutomationElement.ControlTypeProperty,ControlType.ProgressBar),
+  new PropertyCondition(AutomationElement.ControlTypeProperty,ControlType.Group),
+  new PropertyCondition(AutomationElement.ControlTypeProperty,ControlType.Custom));
+ static readonly Condition activityElements=new OrCondition(navigationElement,activityTypes);
+ // Match only known status labels in the provider. Never ask for the Name
+ // of a thread, title editor, user message or generic text element.
+ static Condition StatusMatches(params string[] labels){
+  return new AndCondition(activityTypes,new OrCondition(labels.Select(label=>(Condition)
+   new PropertyCondition(AutomationElement.NameProperty,label)).ToArray()));
+ }
+ static readonly Condition workingStatus=StatusMatches("正在处理","處理中","Working",
+  "主聊天正在运行。侧边聊天未成功。","主要對話處理中。側邊對話失敗。","Main chat is working. Side chat failed.");
+ static readonly Condition approvalStatus=StatusMatches("需要用户输入","需要輸入","Needs input","待审批","待核准","Needs approval");
+ internal static bool IsActivityIcon(string className){
+  var cls=" "+(className??"")+" ";
+  return cls.Contains(" flex ")&&cls.Contains(" h-5 ")&&cls.Contains(" min-w-5 ")&&
+   cls.Contains(" shrink-0 ")&&cls.Contains(" items-center ")&&cls.Contains(" justify-center ");
+ }
+ internal static bool IsActivitySpinner(string className){
+  var cls=" "+(className??"")+" ";
+  return cls.Contains(" motion-safe:animate-spin ")&&cls.Contains(" motion-reduce:hidden ")&&
+   cls.Contains(" contain-layout ")&&cls.Contains(" contain-paint ")&&cls.Contains(" contain-style ")&&
+   cls.Contains(" inline-flex ")&&cls.Contains(" h-fit ")&&cls.Contains(" w-fit ")&&cls.Contains(" leading-none ");
+ }
+ void AddIndicator(Rect r,Pt origin,string state){
+  int x=(int)Math.Floor(r.Left-origin.X),y=(int)Math.Floor(r.Top-origin.Y);
+  AddActivityMarker(x,y,(int)Math.Ceiling(r.Right-origin.X)-x,(int)Math.Ceiling(r.Bottom-origin.Y)-y,state);
+ }
+ void MatchStatus(AutomationElement scroll,Pt origin,Condition condition,string state){
+  foreach(AutomationElement match in scroll.FindAll(TreeScope.Descendants,condition)){
+   var cached=match.Cached;
+   if(!cached.IsOffscreen&&Measurable(cached.BoundingRectangle)&&IsActivityIcon(cached.ClassName))
+    AddIndicator(cached.BoundingRectangle,origin,state);
+  }
+ }
+ internal static bool IsConversationRowClass(string className){
+  var cls=" "+(className??"")+" ";
+  return cls.Contains(" sidebar-item ")&&(cls.Contains(" pe-2 ")||cls.Contains("thread")||cls.Contains("conversation"));
+ }
+ internal static bool IsThreadScroller(string className){
+  var cls=" "+(className??"")+" ";
+  return cls.Contains(" threadScroller-")||cls.Contains(" overflow-y-auto ")&&
+   cls.Contains(" contain-pane-overscroll ")&&cls.Contains(" scrollbar-stable ");
+ }
+ static bool InSidebarColumn(Rect r,SideGeo geo,Pt origin){
+  int right=geo.body.x;double margin=Math.Max(3,4*geo.button.scale);
+  return Measurable(r)&&r.Left-origin.X>=-margin&&r.Right-origin.X<=right+margin&&r.Width>=right*.55;
+ }
+ static AutomationElement ThreadScroller(AutomationElement header,SideGeo geo,Pt origin,out Rect clip){
+  // Newer hosts group the toolbar and optional shortcut rows in a header
+  // block. Its next sibling is the list. Older hosts put it by the toolbar.
+  // Bound the walk to nearby nodes in the same sidebar column and descend
+  // only into one qualified list, never into the surrounding document.
+  var tw=TreeWalker.RawViewWalker;var b=geo.button;
+  AutomationElement anchor=header,legacy=null;clip=Rect.Empty;
+  int end=geo.footerTop>0?geo.footerTop:b.ch-(int)Math.Ceiling(46*b.scale);
+  for(int level=0;level<3&&anchor!=null;level++){
+   var sibling=tw.GetNextSibling(anchor);
+   if(sibling!=null){
+    var info=sibling.Current;var r=info.BoundingRectangle;
+    if(InSidebarColumn(r,geo,origin)&&r.Height>=16*b.scale&&r.Top-origin.Y<end&&
+       r.Bottom-origin.Y>b.y+b.h&&info.ControlType!=ControlType.Document&&!info.IsOffscreen){
+     if(IsThreadScroller(info.ClassName)){clip=r;return sibling;}
+     if(level==0&&r.Height>=(end-b.y-b.h)*.5){legacy=sibling;clip=r;}
+    }
+   }
+   if(level==2)break;
+   var parent=tw.GetParent(anchor);if(parent==null)break;
+   var bounds=parent.Current.BoundingRectangle;
+   if(!InSidebarColumn(bounds,geo,origin)||parent.Current.ControlType==ControlType.Document||
+      bounds.Top-origin.Y>b.y+b.h||bounds.Bottom-origin.Y>end||bounds.Height>b.ch*.5)break;
+   anchor=parent;
+  }
+  return legacy;
+ }
+ // Collect only the visible thread-row geometry. Never collect labels, titles,
+ // or prompt content, and never close for a project heading or unused space.
+ static void FindNavigation(AutomationElement header,SideGeo geo,Pt origin){
+  Rect clip;
+  var scroll=ThreadScroller(header,geo,origin,out clip);if(scroll==null)return;
+  var b=geo.button;double z=b.scale;
+  geo.navigationTop=Math.Max(b.y+b.h,(int)Math.Ceiling(clip.Top-origin.Y));
+  int bottomEdge=(int)Math.Floor(clip.Bottom-origin.Y);
+  if(b.ch-bottomEdge>=28*z&&b.ch-bottomEdge<=68*z)geo.footerTop=bottomEdge;
+  int end=Math.Min(bottomEdge,geo.footerTop>0?geo.footerTop:b.ch-(int)Math.Ceiling(46*z));
+  if(end<=geo.navigationTop)return;
+  int edge=Math.Min(geo.body.x-(int)Math.Ceiling(10*z),(int)Math.Floor(clip.Right-origin.X));
+  long sampled=Stopwatch.GetTimestamp();
+  bool hasStatusIcon=false;
+  var cache=new CacheRequest{TreeScope=TreeScope.Element,AutomationElementMode=AutomationElementMode.None};
+  cache.Add(AutomationElement.ClassNameProperty);cache.Add(AutomationElement.BoundingRectangleProperty);cache.Add(AutomationElement.IsOffscreenProperty);
+  cache.Add(AutomationElement.ControlTypeProperty);
+  using(cache.Activate()){
+   foreach(AutomationElement item in scroll.FindAll(TreeScope.Descendants,geo.collectActivity?activityElements:navigationElement)){
+    var e=item.Cached;var r=e.BoundingRectangle;
+    if(e.IsOffscreen||!Measurable(r)||r.Height>66*z)continue;
+    if(e.ControlType==ControlType.Edit){
+     geo.AddNavigationEditor((int)(r.Left-origin.X+r.Width/2),(int)(r.Top-origin.Y+r.Height/2));
+     continue;
+    }
+    // Keep independently exposed action buttons out of thread hits. Use the
+    // button rectangles already in this cache, never assume a fixed end gap.
+    if(r.Width<clip.Width*.55){
+     if(geo.collectActivity&&e.ControlType!=ControlType.Button){
+      if(IsActivityIcon(e.ClassName))hasStatusIcon=true;
+      else if(IsActivitySpinner(e.ClassName))geo.AddIndicator(r,origin,"running");
+     }
+     if(e.ControlType!=ControlType.Button||(" "+e.ClassName+" ").Contains(" before:sidebar-item "))continue;
+     int ax=(int)Math.Floor(r.Left-origin.X),ay=(int)Math.Floor(r.Top-origin.Y);
+     geo.AddNavigationAction(ax,ay,(int)Math.Ceiling(r.Right-origin.X)-ax,(int)Math.Ceiling(r.Bottom-origin.Y)-ay);
+     continue;
+    }
+    if(r.Height<16*z||e.ControlType!=ControlType.Button&&e.ControlType!=ControlType.Group)continue;
+    if(!IsConversationRowClass(e.ClassName))continue;
+    int x=Math.Max(0,(int)Math.Ceiling(r.Left-origin.X)),y=Math.Max(geo.navigationTop,(int)Math.Ceiling(r.Top-origin.Y));
+    int right=Math.Min(edge,(int)Math.Floor(r.Right-origin.X)),bottom=Math.Min(end,(int)Math.Floor(r.Bottom-origin.Y));
+    geo.AddNavigationRow(x,y,right-x,bottom-y);
+    // Preserve the whole native row for the beam. The click hitbox above
+    // intentionally stops short of the scrollbar and can be partially visible.
+    if(geo.collectActivity&&r.Top>=clip.Top&&r.Bottom<=clip.Bottom&&r.Left>=clip.Left&&r.Right<=clip.Right){
+     int ax=(int)Math.Ceiling(r.Left-origin.X),ay=(int)Math.Ceiling(r.Top-origin.Y);
+     geo.AddActivityRow(ax,ay,(int)Math.Floor(r.Right-origin.X)-ax,(int)Math.Floor(r.Bottom-origin.Y)-ay,
+      IsHighlightedThread(e.ClassName));
+    }
+   }
+   if(geo.collectActivity&&geo.activityCandidates!=null){
+    try{
+     if(hasStatusIcon){
+      geo.MatchStatus(scroll,origin,workingStatus,"running");
+      geo.MatchStatus(scroll,origin,approvalStatus,"approval");
+     }
+     geo.activitySampled=sampled;
+     geo.activityScroller=scroll;
+    }catch{geo.activityInvalidated=true;}
+   }
+  }
+ }
  public static SideGeo Read(IntPtr host,Color prior,bool inspect=false){
+  long started=Stopwatch.GetTimestamp();
   bool parked=inspect&&Sys.IsIconic(host);
   if(!parked&&!Sys.Visible(host))return null;
   Sys.Box client;if(!Sys.GetClientRect(host,out client))return null;
@@ -140,12 +618,16 @@ internal sealed class SideGeo {
   if(!parked&&(!Sys.Visible(host)||Sys.Origin(host)!=origin))return null;
   var nav=Positions(client.Width,client.Height,(int)Math.Round(box.Right-origin.X),Math.Max(0,(int)Math.Ceiling(box.Top-origin.Y)),left-origin.X,right-origin.X,mid-origin.Y,sc,light,fill,key);
   if(nav!=null&&!parked){
+   nav.readStarted=started;
    try{
     var scroll=tw.GetParent(top).Current.BoundingRectangle;
     int footer=(int)Math.Floor(scroll.Bottom-origin.Y);
     if(client.Height-footer>=28*sc&&client.Height-footer<=68*sc)nav.footerTop=footer;
    }catch{}
-   try{nav.nativePopup=OverlayPresent(doc,nav,origin);}catch{}
+   var prefs=PanelPrefs.Live;
+   nav.collectActivity=!inspect&&prefs.enabled&&prefs.motion&&prefs.sidebarRunningBeam&&Sys.GetForegroundWindow()==host;
+   try{FindNavigation(top,nav,origin);}catch{nav.activityInvalidated=true;}
+   try{nav.nativePopup=OverlayPresent(doc,nav,origin);}catch{nav.overlayReadFailed=true;}
   }
   return nav;
  }
@@ -180,12 +662,13 @@ internal sealed class BoardPipe:IDisposable{
  }
 }
 internal sealed class ConfigPT{
- public bool auto{get;set;} public bool shortNum{get;set;} public bool estimate{get;set;} public int start{get;set;} public int theme{get;set;}
- public ConfigPT(){auto=true;estimate=true;start=1;}
- static string FilePath{get{return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"Programs","CodexTokenMeter","display-preferences.json");}}
+ public bool auto{get;set;} public bool shortNum{get;set;} public bool estimate{get;set;} public int theme{get;set;}
+ [ScriptIgnore] public int start{get;set;}
+ public ConfigPT(){auto=true;estimate=true;start=5;}
+ static string FilePath{get{return Path.Combine(PanelPrefs.Root,"display-preferences.json");}}
  public static ConfigPT Load(){
   try{if(File.Exists(FilePath)&&new FileInfo(FilePath).Length<2048){var q=new JavaScriptSerializer().Deserialize<ConfigPT>(File.ReadAllText(FilePath));
-   if(q!=null&&q.start>=0&&q.start<=5&&q.theme>=0&&q.theme<=2)return q;}}catch{}return new ConfigPT();
+   if(q!=null&&q.theme>=0&&q.theme<=2){q.start=5;return q;}}}catch{}return new ConfigPT();
  }
  public bool Save(){
   try{File.WriteAllText(FilePath,new JavaScriptSerializer().Serialize(this),new UTF8Encoding(false));return true;}catch{return false;}
@@ -199,19 +682,45 @@ internal sealed class BoardView {
  public BoardData data;
  public ConfigPT prefs;
  public int tab,range,source,model,page,filter,bucket,menu,selected=-1,take=10,modelPage,menuPage;
- public bool reverse,busy,byCount,saveError;
+ public bool reverse,busy,byCount,saveError,temporaryRange,partialFilters;
+ bool isolated;
+ string customStart="",customEnd="";
  public int progress,of;
  public string hover="",key="";
  public float width,height;
  public readonly List<Hit> regions=new List<Hit>();
  public static string[] titles={"概览","请求事件","错误事件","设置"};
- public static string[] ranges={"当前会话","今天","昨天","近 7 天","近 30 天","本次周期"};
+ public static string[] ranges={"当前会话","今天","昨天","近 7 天","近 30 天","本次周期","全部时间","本月","近 24 小时","本周","上次自定义"};
+ static readonly string[] presets={"current","today","yesterday","7d","30d","weeklyQuota","all","month","24h","week","custom"};
+ static readonly int[] boardRanges={0,1,2,3,4,9,5,6,7,8,10};
+ static readonly string[] ordinaryRanges=ranges.Take(10).ToArray();
+ public string[] AvailableRanges{get{return customStart.Length>0?ranges:ordinaryRanges;}}
  public static string[] sources={"全部来源","桌面","命令行","子任务","其他来源"};
  public static string[] filters={"全部请求","命中低于 50%","有速度样本","含推理输出"};
  public static string[] themes={"跟随应用","浅色","深色"};
- public BoardView(ConfigPT cfg){prefs=cfg;range=cfg.start;}
+ public BoardView(ConfigPT cfg){prefs=cfg;range=cfg.start>=0&&cfg.start<presets.Length?cfg.start:5;isolated=ViewMemory.IsTestHost();}
+ static bool HasDates(ViewMemory saved){
+  DateTime start,end;
+  return DateTime.TryParseExact(saved.start,"yyyy-MM-dd",CultureInfo.InvariantCulture,DateTimeStyles.None,out start)&&
+    DateTime.TryParseExact(saved.end,"yyyy-MM-dd",CultureInfo.InvariantCulture,DateTimeStyles.None,out end)&&start<=end;
+ }
+ public static BoardView FromHistory(ConfigPT cfg,bool isolated){
+  var saved=ViewMemory.Load(isolated);
+  int index=Array.IndexOf(presets,saved.preset);
+  bool dated=HasDates(saved);
+  if(index==10&&!dated)index=-1;
+  // A fallback is a presentation choice only. Opening the board never
+  // writes over a date range or a filter saved by the full panel.
+  cfg.start=index<0?5:index;
+  return new BoardView(cfg){isolated=isolated,temporaryRange=index<0,
+   customStart=dated?saved.start:"",customEnd=dated?saved.end:"",
+   source=saved.source=="app"?1:saved.source=="cli"?2:0,
+   partialFilters=saved.source!="all"&&saved.source!="app"&&saved.source!="cli"||
+                  saved.device!="all"&&saved.device!="local"||saved.models!=null&&saved.models.Length>0};
+ }
  public string Request(bool refresh){
-  return new JavaScriptSerializer().Serialize(new{range=range==5?9:range,key,source,model,page,take,errors=tab==2,filter=tab==1?filter:0,bucket=tab==1?bucket:0,reverse,estimate=prefs.estimate,refresh,progress=true});
+  return new JavaScriptSerializer().Serialize(new{range=boardRanges[range],start=range==10?customStart:"",end=range==10?customEnd:"",
+   key,source,model,page,take,errors=tab==2,filter=tab==1?filter:0,bucket=tab==1?bucket:0,reverse,estimate=prefs.estimate,refresh,progress=true});
  }
  public void Set(BoardData d){
   data=d;busy=false;progress=of=0;if(!d.ok)return;
@@ -240,9 +749,24 @@ internal sealed class BoardView {
    if(arg==3)prefs.estimate=!prefs.estimate;
    if(persist)saveError=!prefs.Save();return 0;
   }
-  if(action=="theme"||action=="initial"){
-   if(action=="theme")prefs.theme=arg;else prefs.start=arg;
+  if(action=="theme"){
+   prefs.theme=arg;
    if(persist)saveError=!prefs.Save();return 0;
+  }
+  if(action=="range"||action=="initial"){
+   if(colon<0||!Int32.TryParse(op.Substring(colon+1),out arg)||arg<0||arg>=presets.Length)return 0;
+   if(arg==10){
+    if(customStart.Length==0)return 0;
+    if(persist){
+     var latest=ViewMemory.Load(isolated);
+     if(!HasDates(latest)){saveError=true;return 0;}
+     customStart=latest.start;customEnd=latest.end;
+    }
+   }
+   prefs.start=range=arg;temporaryRange=false;selected=-1;page=modelPage=model=bucket=filter=0;
+   if(persist)saveError=!ViewMemory.RememberPreset(isolated,presets[arg]);
+   data=null;
+   return tab==3?0:1;
   }
   selected=-1;
   if(action=="page"){page=Math.Max(0,Math.Min(Math.Max(0,data.pages-1),page+arg));return 1;}
@@ -252,7 +776,6 @@ internal sealed class BoardView {
   if(action=="filter"){filter=arg;bucket=0;return 1;}
   bucket=0;filter=0;
   if(action=="tab"){tab=arg;reverse=false;return tab==3?0:1;}
-  if(action=="range"){range=arg;model=source=0;return 1;}
   if(action=="source"){source=arg;model=0;return 1;}
   if(action=="model"){model=arg;return 1;}
   if(action=="drill"){model=arg;tab=1;return 1;}
@@ -270,33 +793,109 @@ internal sealed class Dash {
  readonly Color[] palette;
  const float gutter=14;
  float footer;
+ // The upstream sidebar uses Material Symbols "tune" at 16 DIP; the page header
+ // uses 18 DIP.  The source glyph has a 960-unit em, 60-unit rounded strokes
+ // and staggered vertical faders, not three horizontal lines with circular dots.
+ static int Snap(double value){return (int)Math.Round(value,MidpointRounding.AwayFromZero);}
+ static void TuneStroke(Graphics g,SolidBrush brush,int x,int y,int w,int h){
+  if(w<1||h<1)return;
+  int d=Math.Min(w,h);
+  if(d==1){
+   g.SmoothingMode=SmoothingMode.None;g.PixelOffsetMode=PixelOffsetMode.None;
+   g.FillRectangle(brush,x,y,w,h);return;
+  }
+  // Grid-aligned sides stay solid. Only the two rounded tips need antialiasing.
+  g.SmoothingMode=SmoothingMode.AntiAlias;g.PixelOffsetMode=PixelOffsetMode.Half;
+  using(var path=new GraphicsPath()){
+   if(w>h){path.AddArc(x,y,d,d,90,180);path.AddArc(x+w-d,y,d,d,270,180);}
+   else{path.AddArc(x,y,d,d,180,180);path.AddArc(x,y+h-d,d,d,0,180);}
+   path.CloseFigure();g.FillPath(brush,path);
+  }
+ }
  public static void Sliders(Graphics g,float cx,float cy,float scale,Color color){
   var saved=g.Save();
   try{
-   var bounds=new[]{new PointF(cx-7.5f*scale,cy),new PointF(cx+7.5f*scale,cy)};
+   var bounds=new[]{new PointF(cx-8f*scale,cy-8f*scale),new PointF(cx+8f*scale,cy+8f*scale)};
    g.TransformPoints(CoordinateSpace.Device,CoordinateSpace.World,bounds);
    g.ResetTransform();g.PageUnit=GraphicsUnit.Pixel;
-   float z=(bounds[1].X-bounds[0].X)/15;
-   int left=(int)Math.Round(bounds[0].X),right=(int)Math.Round(bounds[1].X);
-   int line=Math.Max(1,(int)Math.Round(1.35*z)),diameter=Math.Max(4,(int)Math.Round(4.15*z));
-   int y0=(int)Math.Round(bounds[0].Y-line*.5),delta=(int)Math.Round(z*5.25);
+   double unit=(bounds[1].X-bounds[0].X)/960.0;
+   double x=(bounds[0].X+bounds[1].X)*.5,y=(bounds[0].Y+bounds[1].Y)*.5;
+   int width=Math.Max(1,Snap(60*unit)),gap=Math.Max(1,Snap(60*unit));
+   int left=Snap(x-360*unit),right=Snap(x+360*unit);
+   int middle=Snap(y-width*.5),delta=Snap(248*unit);
    using(var fill=new SolidBrush(color)){
     for(int i=0;i<3;i++){
-     int y=y0+(i-1)*delta;float x=(float)Math.Round((left+right)*.5+(i==1?3:-2.6)*z-diameter*.5);
-     g.SmoothingMode=SmoothingMode.None;g.FillRectangle(fill,left,y,right-left,line);
-     g.SmoothingMode=SmoothingMode.AntiAlias;
-     g.FillEllipse(fill,x-.5f,y+(line-diameter)*.5f-.5f,diameter,diameter);
+     int row=middle+(i-1)*delta;
+     int thumb=Snap(x+(i==0?143:i==1?-143:-23)*unit-width*.5);
+     int length=Math.Max(width+2,Snap((i==1?226:225)*unit));
+     int top=Snap(row+(width-length)*.5);
+     if(i==1){
+      TuneStroke(g,fill,left,row,thumb+width-left,width);
+      TuneStroke(g,fill,thumb+width+gap,row,right-thumb-width-gap,width);
+     }else{
+      TuneStroke(g,fill,left,row,thumb-gap-left,width);
+      TuneStroke(g,fill,thumb,row,right-thumb,width);
+     }
+     TuneStroke(g,fill,thumb,top,width,length);
     }
    }
   }finally{g.Restore(saved);}
  }
+ public static bool HasQuick(Spot s){
+  // Keep the name legible before reserving the secondary 27 DIP target.
+  return PanelPrefs.Live.titlebarQuickPanel&&s.w>=(PanelPrefs.Live.sidebar?95:86)*s.scale;
+ }
+ public static int QuickLeft(Spot s){
+  // WM_LBUTTONDOWN supplies integer client coordinates. Ceil keeps exactly
+  // the prior 27 DIP hit range, including at 125% and 175%.
+  return HasQuick(s)?(int)Math.Ceiling(s.w-27*s.scale):s.w;
+ }
+ public static bool QuickHit(Spot s,int x){return x>=QuickLeft(s)&&x<s.w;}
  public static Bitmap Button(Spot s,bool active,bool hot){
   Bitmap b=new Bitmap(s.w,s.h,PixelFormat.Format32bppRgb);
   using(var g=Graphics.FromImage(b)){g.Clear(s.fill);g.SmoothingMode=SmoothingMode.AntiAlias;g.TextRenderingHint=TextRenderingHint.AntiAliasGridFit;
    float z=(float)s.scale,w=s.w/z,h=s.h/z;g.ScaleTransform(z,z);var c=new Ink(s.light);
    if(active||hot)Rich.Box(g,active?Color.FromArgb(41,c.blue):Color.FromArgb(24,c.main),0,0,w,h,7);
-   bool tiny=w<86||!PanelPrefs.Live.sidebar;Sliders(g,tiny?w/2:13,h/2,1,active?c.blue:c.main);
-   if(!tiny)Rich.Text(g,"Powertools",25,0,w-28,h,12.3f,active?c.blue:c.main,1,active,true);
+   int split=QuickLeft(s);bool quick=split<s.w;
+   if(quick){
+    float x=w-13,mid=h/2;
+    using(var p=new Pen(active?c.blue:c.main,1.3f)){
+     g.DrawRectangle(p,x-6,mid-5,12,10);g.DrawLine(p,x+1,mid-5,x+1,mid+5);
+     g.DrawLine(p,x-4,mid-2,x-1,mid-2);g.DrawLine(p,x-4,mid+1,x-2,mid+1);
+    }
+    var saved=g.Save();
+    try{
+     g.ResetTransform();g.PageUnit=GraphicsUnit.Pixel;g.SmoothingMode=SmoothingMode.None;
+     int y1=Snap((mid-7)*z),y2=Snap((mid+7)*z);
+     using(var line=new SolidBrush(Color.FromArgb(42,c.main)))
+      g.FillRectangle(line,split,y1,Math.Max(1,Snap(z)),y2-y1);
+    }finally{g.Restore(saved);}
+    w=split/z;
+   }
+   // Pausing the automatic features must leave a recognizable way back to
+   // settings, without rewriting the user's compact-sidebar preference.
+   bool tiny=w<67||PanelPrefs.Live.enabled&&!PanelPrefs.Live.sidebar;
+   float iconX=tiny?w/2:w<82?9.5f:11;
+   Sliders(g,iconX,h/2,1,active?c.blue:c.main);
+   if(!tiny){
+    // Rich.Text renders grid-fitted device-pixel fonts; snap both edges once,
+    // including the fractional-DPI reserved quick-panel region.
+    int labelLeft=Snap((w<82?18:22)*z),labelRight=split-Math.Max(1,Snap(z));
+    Rich.Text(g,"Powertools",labelLeft/z,0,(labelRight-labelLeft)/z,h,w<82?10.5f:quick?11.2f:12.3f,active?c.blue:c.main,1,active,true);
+   }
+   if(PanelPrefs.Live.enabled&&PanelPrefs.Live.taskbarBadge&&s.badge>0){
+    // Reserve the clear top edge above the wordmark. The narrow, icon-only
+    // variant keeps the badge in the corner outside the upper track.
+    int height=(int)Math.Floor(8.5*z),width=Snap(10*z);
+    int left=Math.Min(split-width,Snap((iconX+6.5f)*z));
+    var saved=g.Save();
+    try{
+     g.ResetTransform();g.PageUnit=GraphicsUnit.Pixel;g.PixelOffsetMode=PixelOffsetMode.Half;
+     g.SetClip(new Rectangle(left,0,width,height),CombineMode.Intersect);
+     Rich.Box(g,c.blue,left,0,width,height,height*.5f);
+     Rich.Text(g,s.badge>9?"+":s.badge.ToString(),left,0,width,height,8*z,s.light?Color.White:Color.Black,1,true,true);
+    }finally{g.Restore(saved);}
+   }
   }return b;
  }
  public static Bitmap Render(Spot s,BoardView view){
@@ -335,7 +934,7 @@ internal sealed class Dash {
  }
  void Draw(){
   g.Clear(c.bg);
-  Rich.Box(g,Color.FromArgb(31,c.blue),X,13,33,33,9);Sliders(g,X+16.5f,29.5f,1.05f,c.blue);T("Powertools",X+43,10,127,39,18,c.main,0,true);
+  Rich.Box(g,Color.FromArgb(31,c.blue),X,13,33,33,9);Sliders(g,X+16.5f,29.5f,18f/16f,c.blue);T("Powertools",X+43,10,127,39,18,c.main,0,true);
   float navX=R-388;
   Rich.Box(g,light?Rich.C("#E9ECF1"):Rich.C("#282B30"),navX,12,305,35,16);
   float at=navX+3;
@@ -361,7 +960,7 @@ internal sealed class Dash {
   else {
    Filters();
    if(d==null||!d.ok){
-    string msg=v.busy?"正在读取本机用量":d!=null&&d.error=="NO_WEEK"?"尚无有效的本次周期记录":d!=null&&d.error=="NO_THREAD"?"当前页面无法唯一匹配对话":d!=null&&d.error=="MULTI_SCOPE"?"存在多个档案，已停止合并": "暂时无法读取用量记录";
+    string msg=v.busy?"正在读取本机用量":d!=null&&d.error=="NO_WEEK"?"尚无有效的本次周期记录":d!=null&&d.error=="INVALID_DATE"?"自定义日期无效，请重新选择统计范围":d!=null&&d.error=="NO_THREAD"?"当前页面无法唯一匹配对话":d!=null&&d.error=="MULTI_SCOPE"?"存在多个档案，已停止合并": "暂时无法读取用量记录";
     T(msg,X,H*.39f,B,40,17,c.main,1,true);
     if(v.busy){
      float xx=W/2-125;Rich.Box(g,c.line,xx,H*.39f+51,250,5,2.5f);
@@ -371,12 +970,13 @@ internal sealed class Dash {
    }else if(v.tab==0)Overview();else Events();
   }
   Rule(X,footer,B);
-  string note=v.tab==3?(v.saveError?"设置未能保存":"设置保存在这台电脑上"):
+  string note=v.saveError?"设置未能保存":v.temporaryRange?"备用视图暂用本次周期，已保留原统计范围":
+   v.partialFilters?"备用视图仅统计本机，部分筛选未应用":v.tab==3?"设置保存在这台电脑上":
    v.busy?(v.of>0?"正在更新  "+v.progress+" / "+v.of:"正在更新…"):d==null||!d.ok?"本地数据":
    d.missing+d.broken>0?"已统计可读记录  ·  缺少 "+d.missing+" 份，损坏 "+d.broken+" 行":
    "本机记录  ·  "+Rich.N(d.sessions)+" 个会话  ·  "+Rich.N(d.sum.n)+" 次请求";
   T(note,X,footer+1,B*.65f,32,11,c.dim);
-  T(d!=null&&d.ok?(v.prefs.auto?"自动刷新  ·  ":"更新于  ")+d.asOf:"Powertools  ·  Codex",R-B*.33f,footer+1,B*.33f,32,11,c.dim,2);
+  T(d!=null&&d.ok?(PanelPrefs.Live.enabled&&v.prefs.auto?"自动刷新  ·  ":"更新于  ")+d.asOf:"Powertools  ·  Codex",R-B*.33f,footer+1,B*.33f,32,11,c.dim,2);
   if(v.menu>0)Menu();
  }
  void Filters(){
@@ -388,7 +988,7 @@ internal sealed class Dash {
  }
  void Menu(){
   string[] values=null;float x=X,y=105,w=167;string cmd="";
-  if(v.menu==1){values=BoardView.ranges;cmd="range";}
+  if(v.menu==1){values=v.AvailableRanges;cmd="range";}
   if(v.menu==2){values=BoardView.sources;cmd="source";x+=111;}
   if(v.menu==3){values=new[]{"全部模型"}.Concat(d!=null&&d.names!=null?d.names:new string[0]).ToArray();cmd="model";x+=227;w=223;}
   if(v.menu==4){values=BoardView.filters;cmd="filter";x=R-194;y=163;w=192;}
@@ -558,17 +1158,19 @@ internal sealed class Dash {
   T("显示与统计",X,y,B,24,16,c.main,0,true);y+=37;
   float h=Math.Min(78,(footer-y-18)/5);
   Background(X,y,B,h*5);
-  string[] labels={"外观","默认统计范围","自动刷新","紧凑数字","计入估算速度"};
-  string[] hints={"用量面板随 Codex 切换，或指定一种外观。","下次打开 Powertools 时使用。","仅在概览可见时，每 30 秒更新。","汇总数字使用 k、M 和 B 单位。","请求起点缺失时使用日志边界，标记为 ≈。"};
+  string[] labels={"外观","统计范围","自动刷新","紧凑数字","计入估算速度"};
+  string[] hints={"用量面板随 Codex 切换，或指定一种外观。","各面板共用上次选择。","仅在概览可见时，每 30 秒更新。","汇总数字使用 k、M 和 B 单位。","请求起点缺失时使用日志边界，标记为 ≈。"};
   for(int j=0;j<5;j++){
    float row=y+j*h;
    if(j>0)Rule(X+16,row,B-32);
    T(labels[j],X+18,row+h/2-22,193,22,13,c.main,0,true);
    T(hints[j],X+18,row+h/2+3,j==1?Math.Max(153,B-438):B-256,20,11.4f,c.dim,0,false,true);
    if(j<=1){
-    var arr=j==0?BoardView.themes:BoardView.ranges;
-    float cw=j==0?75:Math.Min(78,(B-196)/arr.Length);
-    for(int i=0;i<arr.Length;i++)Btn((j==0?"theme:":"initial:")+i,arr[i],R-17-cw*(arr.Length-i),row+(h-27)/2,cw-3,27,(j==0?v.prefs.theme:v.prefs.start)==i,false,true);
+    var arr=j==0?BoardView.themes:v.AvailableRanges;
+    int columns=j==0?arr.Length:(arr.Length+1)/2;
+    float cw=j==0?75:Math.Min(78,(B-196)/columns),bh=j==0?27:Math.Min(27,(h-4)/2);
+    for(int i=0;i<arr.Length;i++)Btn((j==0?"theme:":"initial:")+i,arr[i],R-17-cw*(columns-i%columns),
+      row+(h-(j==0?bh:2*bh))/2+(i/columns)*bh,cw-3,bh,(j==0?v.prefs.theme:v.prefs.start)==i,false,true);
    }else{
     bool active=j==2?v.prefs.auto:j==3?v.prefs.shortNum:v.prefs.estimate;
     float xx=R-63,yy=row+h/2-11;
@@ -577,19 +1179,106 @@ internal sealed class Dash {
     Hit("cfg:"+(j-1),xx-7,yy-7,56,36);
    }
   }
-  y+=5*h+22;
-  if(y+78<footer){
-   T("关于 Powertools",X,y,B,24,14,c.main,0,true);
-   T("Codex 本地适配版    ·    基于 Agy Powertools 2.20.29 和 Codex Usage Monitor 3.7.2",X,y+29,B,22,11.8f,c.dim);
-   T("仅查看当前档案本机记录。未配置账号同步、代理或联网查询。",X,y+54,B,22,11.8f,c.dim);
-  }
  }
 }
+// Apply masks only to our own child surface. The desktop/app window and
+// WebView controller never change ownership or receive injected input.
+internal sealed class PanelMask:IDisposable {
+ [DllImport("gdi32.dll")] static extern IntPtr CreateRectRgn(int l,int t,int r,int b);
+ [DllImport("gdi32.dll")] static extern int CombineRgn(IntPtr dst,IntPtr a,IntPtr b,int mode);
+ [DllImport("user32.dll")] static extern int GetWindowRgn(IntPtr hwnd,IntPtr rgn);
+ [DllImport("user32.dll")] static extern int SetWindowRgn(IntPtr hwnd,IntPtr rgn,bool repaint);
+ [DllImport("kernel32.dll")] static extern uint GetCurrentProcessId();
+ IntPtr target,original;
+ bool clipped,hidden;
+ int width,height;
+ Rectangle[] last;
+ static bool Ours(IntPtr hwnd){
+  uint id;if(hwnd==IntPtr.Zero||!Sys.IsWindow(hwnd))return false;
+  Sys.GetWindowThreadProcessId(hwnd,out id);
+  return id==GetCurrentProcessId()&&(Sys.GetWindowLong(hwnd,-16)&0x40000000)!=0;
+ }
+ void Conceal(){
+  if((Sys.GetWindowLong(target,-16)&0x10000000)!=0){Sys.ShowWindow(target,0);hidden=true;}
+ }
+ bool Reveal(){
+  if(!hidden)return true;
+  if(!Sys.SetWindowPos(target,IntPtr.Zero,0,0,0,0,0x257))return false;
+  hidden=false;return true;
+ }
+ bool ClearRegion(){
+  if(!clipped)return true;
+  if(SetWindowRgn(target,original,true)==0)return false;
+  original=IntPtr.Zero;clipped=false;last=null;return true;
+ }
+ public bool Reset(){
+  bool ok=true;
+  if(Ours(target))ok=ClearRegion()&&Reveal();
+  if(original!=IntPtr.Zero)Sys.DeleteObject(original);
+  original=target=IntPtr.Zero;last=null;hidden=clipped=false;return ok;
+ }
+ public bool Apply(IntPtr hwnd,Spot bounds,Rectangle[] exclusions){
+  if(hwnd!=target){Reset();if(!Ours(hwnd))return false;target=hwnd;}
+  if(!Ours(hwnd)||bounds==null)return false;
+  if(exclusions==null){Conceal();return true;}
+  if(exclusions.Length==0){
+   if(!ClearRegion()){Conceal();return false;}return Reveal();
+  }
+  if(clipped&&bounds.w==width&&bounds.h==height&&last!=null&&last.SequenceEqual(exclusions))return Reveal();
+  IntPtr outer=CreateRectRgn(0,0,bounds.w,bounds.h);
+  try{
+   if(outer==IntPtr.Zero)return false;
+   if(!clipped&&original==IntPtr.Zero){
+    var existing=CreateRectRgn(0,0,0,0);if(existing==IntPtr.Zero)return false;
+    if(GetWindowRgn(hwnd,existing)>0)original=existing;else Sys.DeleteObject(existing);
+   }
+   if(original!=IntPtr.Zero&&CombineRgn(outer,outer,original,1)==0)return false;
+   foreach(var rect in exclusions){
+    var hole=CreateRectRgn(rect.Left,rect.Top,rect.Right,rect.Bottom);
+    if(hole==IntPtr.Zero)return false;
+    try{if(CombineRgn(outer,outer,hole,4)==0)return false;}finally{Sys.DeleteObject(hole);}
+   }
+   if(SetWindowRgn(hwnd,outer,true)==0)return false;
+   outer=IntPtr.Zero;last=(Rectangle[])exclusions.Clone();width=bounds.w;height=bounds.h;clipped=true;
+   return Reveal();
+  }finally{
+   if(outer!=IntPtr.Zero){Sys.DeleteObject(outer);Conceal();}
+  }
+ }
+ public void Dispose(){Reset();}
+}
 internal sealed class Sidebar:IDisposable {
+ bool quick;
+ bool closeToButton;
+ static Spot QuickBounds(SideGeo geo){
+  var next=geo.body.Copy();
+  int width=Math.Min(next.w,(int)Math.Round(940*geo.button.scale));
+  if(!PanelPrefs.Live.pinOverview)next.h=Math.Min(next.h,(int)Math.Round(Math.Max(420*geo.button.scale,Math.Min(760*geo.button.scale,next.h*.76))));
+  next.x+=next.w-width;next.w=width;
+  next.scale=Math.Min(geo.button.scale,Math.Max(.65,width/345.0));
+  return next;
+ }
+ // Keep the profile menu, message input and the native navigation bar clear.
+ public static Spot ToolBounds(SideGeo geo,string tool,bool pinned){
+  var b=geo.button;var body=geo.body.Copy();double z=b.scale;
+  int pad=Math.Max(3,(int)Math.Round(5*z)),top=b.y+b.h+pad;
+  int footer=geo.footerTop>0?geo.footerTop:b.ch-(int)Math.Ceiling(46*z);
+  int width=body.x-2*pad,height=footer-top-pad;
+  if(tool=="monitor"&&width>=200*z&&height>=215*z){
+   body.scale=z;body.x=pad;body.y=top;body.w=width;body.h=height;return body;
+  }
+  int target=(int)Math.Round((pinned?436:568)*z);
+  int available=Math.Max(1,body.w-2*pad);
+  body.w=Math.Min(available,target);
+  body.x=geo.body.x+geo.body.w-pad-body.w;
+  body.y+=pad;body.h=Math.Max(1,body.h-2*pad);body.scale=z;
+  return body;
+ }
  readonly IntPtr host;
  readonly object stateLock=new object();
  BoardPipe pipe;
  CommunityPage community;
+ SidebarBeamHost activityHost;
  int preferencesVersion;
  Strip button,page;
  BoardView view;
@@ -602,25 +1291,165 @@ internal sealed class Sidebar:IDisposable {
  BoardData received;
  static long Millis{get{return DateTime.UtcNow.Ticks/10000;}}
  [DllImport("user32.dll")] static extern bool GetCursorPos(out Pt pt);
- public Sidebar(IntPtr hwnd){host=hwnd;}
+ [DllImport("user32.dll")] static extern short GetAsyncKeyState(int key);
+ readonly PanelMask mask=new PanelMask();
+ Spot lastMaskBounds;
+ readonly System.Windows.Forms.Timer navigationTimer=new System.Windows.Forms.Timer{Interval=15};
+ bool leftDown,suspended;
+ public Action GeometryHint;
+ bool overAccount;
+ long accountSince;
+ SideGeo accountFrame;
+ Pt? pendingPress;
+ Rectangle pendingRow;
+ string candidateKey;
+ SideGeo candidateFrame;
+ // A title in a popup is not a conversation switch. Require two independent
+ // unobstructed layout observations; repeated ticks on one snapshot count once.
+ internal bool ConfirmTitleChange(SideGeo current,bool protectedArea){
+  string title=current==null||current.button==null?null:current.button.titleKey;
+  if(!shown||current==null||protectedArea||current.nativePopup||current.SkydiveActive||current.overlayReadFailed||current.buttonCovered||
+     String.IsNullOrEmpty(title)||title==pendingKey){
+   candidateFrame=null;candidateKey=null;return false;
+  }
+  if(candidateKey!=title){candidateFrame=current;candidateKey=title;return false;}
+  if(Object.ReferenceEquals(current,candidateFrame))return false;
+  candidateFrame=null;candidateKey=null;return true;
+ }
+ public Sidebar(IntPtr hwnd){
+  host=hwnd;
+  navigationTimer.Tick+=delegate{WatchNavigation(layout);};
+ }
+ bool UpdateLauncherMask(SideGeo current,int x,int y,bool inHost){
+  bool before=current.SkydiveActive;
+  bool active=current.UpdateSkydiveHover(x,y,inHost);
+  // This is the existing 15 ms pointer sampler. Expose the tip before the
+  // delayed native popup opens, without waiting for a new UIA snapshot.
+  if(before!=active&&lastMaskBounds!=null&&Object.ReferenceEquals(current,layout))
+   UpdatePanelMask(current,lastMaskBounds);
+  return active;
+ }
+ internal bool HandleNavigation(SideGeo current,int x,int y,bool inHost,bool wasDown,bool isDown,bool ownPanel){
+  if(!shown||current==null)return false;
+  bool launcher=UpdateLauncherMask(current,x,y,inHost);
+  bool account=launcher||SideGeo.InAccountArea(current,x,y,inHost)&&!ownPanel;
+  if(account&&activityHost!=null)activityHost.Hide();
+  if(account!=overAccount){
+   overAccount=account;
+   if(account||!current.nativePopup){
+    accountFrame=current;accountSince=Stopwatch.GetTimestamp();
+   }
+   if(GeometryHint!=null)GeometryHint();
+  }
+  if(account||current.overlayReadFailed){pendingPress=null;return false;}
+  if(accountFrame!=null){
+   // A packet can arrive after the click but have been sampled before the
+   // hover. Save one real down edge until a newer overlay scan confirms it.
+   if(Object.ReferenceEquals(current,accountFrame)||(current.readStarted!=0&&current.readStarted<=accountSince)){
+    if(current.nativePopup)pendingPress=null;
+    if(isDown&&!wasDown&&!current.nativePopup){
+     pendingPress=null;
+     if(SideGeo.ShouldCloseForNavigation(current,x,y,inHost,false,true,ownPanel)){
+      pendingPress=new Pt(x,y);pendingRow=current.NavigationAt(x,y);
+      accountFrame=current;accountSince=Stopwatch.GetTimestamp();
+      if(GeometryHint!=null)GeometryHint();
+     }
+    }
+    return false;
+   }
+   accountFrame=null;
+   if(pendingPress.HasValue){
+    var pt=pendingPress.Value;pendingPress=null;
+    if(!current.nativePopup&&pendingRow==current.NavigationAt(pt.X,pt.Y)&&
+       SideGeo.ShouldCloseForNavigation(current,pt.X,pt.Y,true,false,true,false)){
+     Close();return true;
+    }
+   }
+  }
+  if(!SideGeo.ShouldCloseForNavigation(current,x,y,inHost,wasDown,isDown,ownPanel))return false;
+  Close();return true;
+ }
+ internal bool SamplePrimary(bool focused,bool down){
+  // Keep the real button level across activation. Pretending it was held
+  // loses the first activating click, while clearing it accepts a drag-in.
+  bool press=focused&&down&&!leftDown;
+  leftDown=down;
+  if(!focused)pendingPress=null;
+  return press;
+ }
+ void WatchNavigation(SideGeo current){
+  if(!shown||current==null||suspended)return;
+  bool prior=leftDown,down=(GetAsyncKeyState(1)&0x8000)!=0;
+  bool focused=Sys.GetForegroundWindow()==host;
+  bool press=SamplePrimary(focused,down);
+  if(!focused){if(current.SkydiveActive)UpdateLauncherMask(current,0,0,false);return;}
+  Pt pt;if(!GetCursorPos(out pt))return;
+  var org=Sys.Origin(host);int x=pt.X-org.X,y=pt.Y-org.Y;
+  if(!press&&!overAccount&&accountFrame==null&&!current.SkydiveActive&&!SideGeo.InAccountArea(current,x,y,true))return;
+  bool inHost=Sys.OnHost(host,pt.X,pt.Y);
+  var under=press&&inHost?Sys.WindowFromPoint(pt):IntPtr.Zero;
+  IntPtr panel=community!=null&&community.surface!=null?community.surface.Handle:page!=null?page.Handle:IntPtr.Zero;
+  bool ownPanel=under!=IntPtr.Zero&&panel!=IntPtr.Zero&&(panel==under||Sys.IsChild(panel,under));
+  HandleNavigation(current,x,y,inHost,prior,leftDown,ownPanel);
+ }
+ void BeginNavigation(){
+  leftDown=(GetAsyncKeyState(1)&0x8000)!=0;
+  navigationTimer.Start();
+ }
+ internal bool UpdatePanelMask(SideGeo current,Spot bounds){
+  IntPtr panel=community!=null&&community.surface!=null?community.surface.Handle:page!=null?page.Handle:IntPtr.Zero;
+  if(panel==IntPtr.Zero)return false;
+  lastMaskBounds=current==null?null:bounds;
+  return mask.Apply(panel,bounds,current==null?null:current.PanelExclusions(bounds));
+ }
  public bool IsOpen{get{return shown;}}
  public bool Reserved{get;private set;}
  public bool ProtectPopup{get;private set;}
- public void Close(){
-  if(community!=null){var active=community;community=null;active.Dispose();}
+ public void Close(){CloseCore(true);}
+ void CloseCore(bool navigating){
+  navigationTimer.Stop();mask.Reset();candidateKey=null;candidateFrame=null;suspended=false;
+  overAccount=false;accountFrame=null;pendingPress=null;lastMaskBounds=null;
+  if(community!=null){var active=community;community=null;if(navigating)active.CloseForNavigation();else active.Dispose();}
   if(page!=null)page.Hide();
-  shown=false;drawBtn=true;view=null;pendingKey=null;waiting=again=false;
+  shown=quick=false;drawBtn=true;view=null;pendingKey=null;waiting=again=false;
   lock(stateLock){generation++;received=null;}
   if(pipe!=null){pipe.Dispose();pipe=null;}
  }
- public void Hide(){if(button!=null)button.Hide();if(shown)Close();layout=null;}
+ public void Hide(){
+  if(activityHost!=null)activityHost.Hide();
+  if(button!=null)button.Hide();
+  if(shown&&layout!=null){
+   suspended=true;candidateKey=null;candidateFrame=null;pendingPress=null;
+   UpdatePanelMask(null,layout.body);
+  }else layout=null;
+ }
+ public void OpenProject(){
+  OpenTool("project");
+ }
+ public void OpenTool(string tool){
+  if(layout==null||ProtectPopup||!Sys.Visible(host)||layout.nativePopup)return;
+  if(tool=="monitor"&&activityHost!=null)activityHost.Hide();
+  if(shown){bool same=community!=null&&community.ActiveTool==tool;Close();if(same)return;}
+  shown=true;quick=false;drawBtn=drawPage=true;
+  pendingKey=layout.button.titleKey;
+  try{community=new CommunityPage(host,ToolBounds(layout,tool,PanelPrefs.Live.pinOverview),pendingKey,false,false,false,tool);BeginNavigation();}
+  catch{CloseCore(false);}
+ }
  void Toggle(int x,int y){
-  if(shown){Close();return;}
   if(layout==null||!Sys.Visible(host))return;
-  view=new BoardView(ConfigPT.Load());shown=true;drawBtn=drawPage=true;pendingKey=layout.button.titleKey;
-  view.key=pendingKey;view.take=RowCount(layout.body);
-  try{community=new CommunityPage(host,layout.body,pendingKey);}
-  catch{community=null;Load(false);}
+  var b=layout.button;
+  bool nowQuick=Dash.QuickHit(b,x);
+  if(shown){bool same=nowQuick==quick&&(community==null||!community.ToolOnly);Close();if(same)return;}
+  quick=nowQuick;
+  BeginNavigation();
+  shown=true;drawBtn=drawPage=true;pendingKey=layout.button.titleKey;
+  try{community=new CommunityPage(host,quick?QuickBounds(layout):layout.body,pendingKey,false,false,false,quick?"overview":"");}
+  catch{OpenFallback(layout);}
+ }
+ void OpenFallback(SideGeo current){
+  community=null;quick=false;drawPage=true;
+  view=BoardView.FromHistory(ConfigPT.Load(),ViewMemory.IsTestHost());
+  view.key=pendingKey;view.take=RowCount(current.body);Load(false);
  }
  static int RowCount(Spot pos){return Math.Max(4,Math.Min(14,(int)((pos.h/pos.scale-319)/34)));}
  void Load(bool force){
@@ -647,41 +1476,80 @@ internal sealed class Sidebar:IDisposable {
    Load(change==2);
   }
  }
- public bool Tick(SideGeo current){
+ void TickActivity(SideGeo current,bool foreground){
+  var prefs=PanelPrefs.Live;
+  bool covered=community!=null&&community.ActiveTool=="monitor"&&(community.ToolOnly||prefs.pinOverview);
+  if(!foreground||!prefs.enabled||!prefs.motion||!prefs.sidebarRunningBeam||covered||ProtectPopup||
+     !current.FreshActivity(Stopwatch.GetTimestamp())){
+   if(activityHost!=null)activityHost.Hide();return;
+  }
+  var rows=current.ActivityRows();
+  if(rows.Length==0){if(activityHost!=null)activityHost.Hide();return;}
+  if(activityHost==null)activityHost=new SidebarBeamHost(host);
+  activityHost.Tick(current,rows,true);
+ }
+ public bool Tick(SideGeo current,Spot composer){
   Reserved=ProtectPopup=false;
+  // Close wins over pinned/keep-on-switch restoration, including a simultaneous
+  // conversation change or resize. Once cleared it cannot reopen on this tick.
+  if(shown&&community!=null&&community.CloseRequested)Close();
   if(current==null||!Sys.Visible(host)){Hide();return false;}
   Sys.Box client;if(!Sys.GetClientRect(host,out client)||current.button.cw!=client.Width||current.button.ch!=client.Height){Hide();return false;}
-  if(shown&&current.button.titleKey!=pendingKey)Close();
+  if(suspended){suspended=false;leftDown=(GetAsyncKeyState(1)&0x8000)!=0;drawBtn=true;drawPage=true;}
+  Pt pt=new Pt();
+  bool focus=Sys.GetForegroundWindow()==host&&GetCursorPos(out pt);
+  current.BindComposerAccent(host,composer,focus,Stopwatch.GetTimestamp());
+  var b=current.button;var body=current.body;
+  var org=Sys.Origin(host);int xx=pt.X-org.X,yy=pt.Y-org.Y;
+  if(shown){current.ContinueSkydive(layout);WatchNavigation(current);}
+  else current.UpdateSkydiveHover(xx,yy,focus);
+  Reserved=current.CoversComposer(composer);
+  ProtectPopup=SideGeo.ReserveForHost(current,xx,yy,focus);
+  if(shown&&(accountFrame!=null||current.overlayReadFailed))ProtectPopup=true;
+  if(ConfirmTitleChange(current,ProtectPopup)){
+   bool restore=PanelPrefs.Live.enabled&&quick&&PanelPrefs.Live.pinOverview&&PanelPrefs.Live.titlebarQuickPanel;
+   var tool=community==null?"":community.ActiveTool;
+   bool preserve=PanelPrefs.Live.enabled&&(tool=="conversation"&&(PanelPrefs.Live.pinOverview||PanelPrefs.Live.keepOverview)
+    ||tool=="monitor"&&PanelPrefs.Live.pinOverview);
+   Close();
+   if(preserve&&!current.nativePopup&&!current.buttonCovered){
+    layout=current;OpenTool(tool);
+   }else if(restore&&!current.nativePopup&&!current.buttonCovered&&Dash.HasQuick(current.button)){
+    layout=current;Toggle(current.button.w-2,1);
+   }
+  }
   bool resize=layout==null||!current.body.Same(layout.body);
-  if(layout==null||!current.button.Same(layout.button))drawBtn=true;
+  if(layout==null||!current.button.Same(layout.button)||current.button.badge!=layout.button.badge)drawBtn=true;
   layout=current;
   if(button==null||!Sys.IsWindow(button.Handle)){
    if(button!=null)button.Dispose();button=new Strip(host,"Powertools");button.Tap=Toggle;drawBtn=true;
+   button.Secondary=delegate{OpenTool("monitor");};
   }
-  var b=layout.button;var body=layout.body;Pt pt=new Pt();
-  bool focus=Sys.GetForegroundWindow()==host&&GetCursorPos(out pt);
-  var org=Sys.Origin(host);int xx=pt.X-org.X,yy=pt.Y-org.Y;
-  Reserved=current.composerCovered;
-  ProtectPopup=SideGeo.ReserveForHost(current,xx,yy,focus);
-  if(ProtectPopup){
-   if(shown)Close();
-   if(current.buttonCovered){button.Hide();drawBtn=true;return false;}
-  }
-  if(preferencesVersion!=PanelPrefs.Version){preferencesVersion=PanelPrefs.Version;drawBtn=true;}
+  if(preferencesVersion!=PanelPrefs.Version){preferencesVersion=PanelPrefs.Version;drawBtn=drawPage=true;}
   bool over=focus&&xx>=b.x&&xx<b.x+b.w&&yy>=b.y&&yy<b.y+b.h;
+  bool near=PanelPrefs.Live.enabled&&PanelPrefs.Live.preload&&focus&&!shown&&!ProtectPopup&&xx>=b.x-35*b.scale&&xx<b.x+b.w+35*b.scale&&yy>=b.y-10*b.scale&&yy<b.y+b.h+42*b.scale;
+  if(near&&!closeToButton)CommunityPage.Warm();
+  closeToButton=near;
   if(over!=hot){hot=over;drawBtn=true;}
-  if(drawBtn||!Sys.IsWindowVisible(button.Handle)){
-   using(var bmp=Dash.Button(b,shown,hot))if(!button.Display(b,bmp)){button.Hide();return false;}
+  if(current.buttonCovered){button.Hide();drawBtn=true;}
+  else if(drawBtn||!Sys.IsWindowVisible(button.Handle)){
+   using(var bmp=Dash.Button(b,shown,hot))if(!button.Display(b,bmp)){button.Hide();if(activityHost!=null)activityHost.Hide();return false;}
    drawBtn=false;
   }
+  TickActivity(current,focus);
   if(!shown)return false;
   if(community!=null){
    if(community.CloseRequested){Close();return false;}
-   if(community.Layout(body))return true;
-   community.Dispose();community=null;view.busy=false;Load(false);
+   if(community.Expanded)quick=false;
+   var active=community.ActiveTool;
+   bool dock=community.ToolOnly||PanelPrefs.Live.pinOverview&&(active=="monitor"||active=="conversation");
+   var bounds=dock?ToolBounds(current,active,PanelPrefs.Live.pinOverview):quick?QuickBounds(current):body;
+   if(community.Layout(bounds)){UpdatePanelMask(current,bounds);return !dock||bounds.x>=current.body.x;}
+   if(community.ToolOnly){CloseCore(false);return false;}
+   mask.Reset();community.Dispose();OpenFallback(current);
   }
   if(resize){
-   drawPage=true;int take=RowCount(body);if(take!=view.take){view.take=take;view.page=0;if(view.tab==1||view.tab==2)Load(false);}
+   drawPage=true;int take=RowCount(body);if(take!=view.take){view.take=take;view.page=0;if(PanelPrefs.Live.enabled&&(view.tab==1||view.tab==2))Load(false);}
   }
   BoardData reply=null;lock(stateLock){reply=received;received=null;}
   if(reply!=null){
@@ -693,7 +1561,7 @@ internal sealed class Sidebar:IDisposable {
     else view.Set(reply);
    }
   }
-  if(!waiting&&view.prefs.auto&&view.tab==0&&Millis-refreshed>30000&&focus)Load(true);
+  if(PanelPrefs.Live.enabled&&!waiting&&view.prefs.auto&&view.tab==0&&Millis-refreshed>30000&&focus)Load(true);
   if(page==null||!Sys.IsWindow(page.Handle)){
    if(page!=null)page.Dispose();page=new Strip(host,"Powertools · 用量概览");page.Tap=TapPage;drawPage=true;
   }
@@ -703,7 +1571,8 @@ internal sealed class Sidebar:IDisposable {
    using(var bmp=Dash.Render(body,view))if(!page.Display(body,bmp)){Close();return false;}
    drawPage=false;
   }
+  UpdatePanelMask(current,body);
   return true;
  }
- public void Dispose(){Close();if(button!=null)button.Dispose();if(page!=null)page.Dispose();}
+ public void Dispose(){if(activityHost!=null)activityHost.Dispose();CloseCore(false);navigationTimer.Dispose();mask.Dispose();if(button!=null)button.Dispose();if(page!=null)page.Dispose();}
 }

@@ -28,3 +28,26 @@ display-preferences.json
 .vs/
 .vscode/
 node_modules/
+
+# Machine-local state and generated packages
+**/offline-language/
+**/LanguageData/
+**/qa-local/
+**/qa-webview/
+**/rehearsal-*/
+**/test-runs/
+python-runtime.txt
+*.protected
+*.argosmodel
+*.model
+*.bin
+*.pyc
+*.pyo
+__pycache__/
+files.json
+language-files.json
+*.pfx
+*.pem
+*.key
+*.dmp
+*.user

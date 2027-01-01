@@ -30,8 +30,8 @@ internal sealed class ActivityLine : IDisposable {
   revision=PanelPrefs.Version;scale=s.scale;light=s.light;background=s.fill;accent=s.accent;
   var prefs=PanelPrefs.Live;
   var palette=new Rich.CardInk(light);string mode=prefs.activityColor;
-  Color ink=prefs.mono||mode=="chatgpt"||mode=="blue"?BeamPalette.Peak(s,prefs):mode=="purple"?palette.indigo:mode=="aurora"?palette.green:palette.blue;
-  bool spectrum=!prefs.mono&&(mode=="rainbow"||mode=="gemini");
+  Color ink=mode=="chatgpt"||mode=="blue"?BeamPalette.Peak(s,prefs):mode=="purple"?palette.indigo:mode=="aurora"?palette.green:palette.blue;
+  bool spectrum=mode=="rainbow"||mode=="gemini";
   int h=Math.Max(2,(int)Math.Ceiling(2*scale)),beam=(int)Math.Round(72*scale);
   draw=paint;span=s.w+beam;y=s.h-h;
   tile=new Bitmap(s.w+span,h,PixelFormat.Format32bppRgb);
@@ -128,85 +128,92 @@ internal static class Rich {
   using(var b=new SolidBrush(c))g.FillEllipse(b,x-1,y-.86667f,2,2);
   using(var p=new Pen(Color.FromArgb(89,c),1.03333f)){p.StartCap=p.EndCap=LineCap.Round;g.DrawArc(p,x-4.06667f,y-4.06667f,8.13334f,8.13334f,135,270);}
  }
- public static int[] Tabs(Spot s){
-  return PanelPrefs.Live.speed?new[]{0,1,2}:new[]{0,1};
- }
- public static float[] Parts(Spot s){
-  if(!PanelPrefs.Live.speed)return new[]{0f,.525f,1f};
-  if(PanelPrefs.Live.icons)return new[]{0f,.333f,.667f,1f};
-  return s.w/s.scale<202?new[]{0f,.35f,.68f,1f}:new[]{0f,.338f,.627f,1f};
- }
- static string TokenText(long n,bool small){
-  if(PanelPrefs.Live.tokenUnit=="zh"){
-   if(n>=100000000)return (n/1e8).ToString("0.##",ci)+"亿";
-   if(n>=10000)return (n/1e4).ToString(small?"0.#":"0.##",ci)+"万";
-  }
-  return Numbers.Abbrev(n,small);
- }
- static string Brief(long n){
-  if(PanelPrefs.Live.tokenUnit=="zh"&&n>=10000)return n>=100000000?(n/1e8).ToString("0.#",ci)+"亿":(n/1e4).ToString("0",ci)+"万";
-  if(n>=1000000000L)return (n/1e9).ToString(n>=10000000000L?"0":"0.#",ci)+"B";
-  if(n>=1000000L)return (n/1e6).ToString(n>=10000000L?"0":"0.#",ci)+"M";
-  if(n>=1000)return (n/1000.0).ToString(n>=10000?"0":"0.#",ci)+"k";
-  return n.ToString(ci);
- }
- static void Activity(Graphics g,float w,float h,Values v,CardInk a,Spot s){
-  if(!v.busy||!PanelPrefs.Live.showActivity||PanelPrefs.Live.motion)return;
-  string mode=PanelPrefs.Live.activityColor;
-  Color c=mode=="aurora"?a.green:mode=="purple"?a.indigo:a.blue;
-  if(PanelPrefs.Live.mono||mode=="chatgpt"||mode=="blue")c=BeamPalette.Peak(s,PanelPrefs.Live);
-  const float phase=.5f;
-  using(var pen=new Pen(Color.FromArgb(52,c),1))g.DrawLine(pen,0,h-1,w,h-1);
-  float x=(w+72)*phase-72;
-  using(var br=new LinearGradientBrush(new PointF(x,h),new PointF(x+70,h),Color.Transparent,c)){
-   var cb=new ColorBlend{Positions=new[]{0f,.33f,.67f,1f},Colors=new[]{Color.FromArgb(0,c),mode=="rainbow"&&!PanelPrefs.Live.mono?a.indigo:c,mode=="rainbow"&&!PanelPrefs.Live.mono?a.green:c,Color.FromArgb(0,c)}};
-   br.InterpolationColors=cb;
-   g.FillRectangle(br,x,h-2,70,1.7f);
-  }
- }
+ public static int[] Tabs(Spot s){return new[]{0,1,2};}
+ public static float[] Parts(Spot s){return new[]{0f,.35f,.68f,1f};}
  public static int TabAt(Spot s,float localX){
   var p=Parts(s);var tabs=Tabs(s);float rel=localX/s.w;
   for(int i=0;i<tabs.Length;i++)if(rel<p[i+1])return tabs[i];return tabs.Last();
  }
+ static string Scaled(double n,bool compact){
+  const string units="kMBTPE";
+  double value=n/1000;
+  int index=0;
+  while(value>=(compact?999.5:999.95)&&index<units.Length-1){value/=1000;index++;}
+  if(value>=999.95)return n.ToString(compact?"0e0":"0.#e0",ci);
+  return value.ToString(compact&&value>=10?"0":"0.#",ci)+units[index];
+ }
+ static string TokenText(long n,bool compact){
+  if(n<0)return "—";
+  if(PanelPrefs.Live.tokenUnit=="zh"&&n>=10000&&n<1000000000000000L){
+   double value=n/1e4;
+   int unit=0;
+   while(value>=(compact?9999.5:9999.95)&&unit<2){value/=1e4;unit++;}
+   return value.ToString(compact&&value>=10?"0":"0.#",ci)+(unit==0?"万":unit==1?"亿":"万亿");
+  }
+  return n<1000?n.ToString(ci):Scaled(n,compact);
+ }
+ static string SpeedText(double? speed,bool compact){
+  if(!speed.HasValue||Double.IsNaN(speed.Value)||Double.IsInfinity(speed.Value)||speed.Value<0)return "—";
+  double value=speed.Value;
+  if(value>0&&value<.1)return "<0.1";
+  if(value>=(compact?999.5:999.95))return Scaled(value,compact);
+  return value.ToString(compact&&value>=10?"0":"0.0",ci);
+ }
+ static string HitText(double? hit,bool compact){
+  if(!hit.HasValue||!(hit.Value>=0&&hit.Value<=100))return "—";
+  if(hit.Value>0&&hit.Value<.1)return compact?"<1%":"<0.1%";
+  if(hit.Value>99.9&&hit.Value<100)return compact?">99%":">99.9%";
+  return hit.Value.ToString(compact?"0.#":"0.0",ci)+"%";
+ }
+ static bool Fits(Graphics g,string text,int pixels,int width){
+  bool cjk=text.Any(ch=>ch>0x2fff);
+  using(var font=new Font(cjk?"Microsoft YaHei UI":"Segoe UI Semibold",pixels,FontStyle.Regular,GraphicsUnit.Pixel))
+  using(var fmt=(StringFormat)StringFormat.GenericTypographic.Clone()){
+   fmt.FormatFlags|=StringFormatFlags.NoWrap|StringFormatFlags.MeasureTrailingSpaces;
+   var st=g.Save();
+   try{
+    g.ResetTransform();g.PageUnit=GraphicsUnit.Pixel;
+    return g.MeasureString(text,font,PointF.Empty,fmt).Width<=width;
+   }finally{g.Restore(st);}
+  }
+ }
+ // Match Text's physical-pixel font limits. Keep the three hit areas fixed,
+ // even when a value needs a shorter representation at the current DPI.
+ static string FitValue(Graphics g,Values v,int column,float room,float scale){
+  int width=(int)Math.Floor(room*scale);
+  int normal=Math.Max(9,(int)Math.Round(11*scale,MidpointRounding.AwayFromZero));
+  int minimum=Math.Max(8,(int)(normal*.73f));
+  string full=column==0?TokenText(v.total,false):column==1?HitText(v.hit,false):SpeedText(v.speed,false);
+  if(Fits(g,full,normal,width))return full;
+  string brief=column==0?TokenText(v.total,true):column==1?HitText(v.hit,true):SpeedText(v.speed,true);
+  if(brief!=full&&Fits(g,brief,normal,width))return brief;
+  if(Fits(g,full,minimum,width))return full;
+  if(brief!=full&&Fits(g,brief,minimum,width))return brief;
+  if(column==0&&v.total>=1000){
+   string shortUnit=Scaled(v.total,true);
+   if(Fits(g,shortUnit,minimum,width))return shortUnit;
+  }
+  return "—";
+ }
  public static Bitmap Toolbar(Spot s,Values v){
   var b=new Bitmap(s.w,s.h,PixelFormat.Format32bppRgb);
   using(var g=Graphics.FromImage(b)){
-   g.Clear(s.fill.IsEmpty?(s.light?Color.White:Color.FromArgb(54,54,54)):s.fill);g.SmoothingMode=SmoothingMode.AntiAlias;g.TextRenderingHint=TextRenderingHint.AntiAliasGridFit;
-   float sc=(float)s.scale,h=s.h/sc,w=s.w/sc,y=h/2;g.ScaleTransform(sc,sc);
+   g.Clear(s.fill.IsEmpty?(s.light?Color.White:Color.FromArgb(54,54,54)):s.fill);
+   g.TextRenderingHint=TextRenderingHint.AntiAliasGridFit;
+   float sc=(float)s.scale,w=s.w/sc;
+   g.ScaleTransform(sc,sc);
    var a=new CardInk(s.light);
-   if(PanelPrefs.Live.mono){a.green=a.main;a.blue=a.main;}
-   var marks=Parts(s);var tabs=Tabs(s);
-   if(w<(PanelPrefs.Live.speed?202:137)&&!PanelPrefs.Live.icons){
-    string[] labels={"Token","缓存","tok/s"};
-    string[] nums={w<118?Brief(v.total):TokenText(v.total,true),v.hit.HasValue?v.hit.Value.ToString(w<113?"0":"0.0",ci)+"%":"—",
-       (v.mode=="estimated"?"≈":"")+(v.speed.HasValue?v.speed.Value.ToString(w<105?"0":"0.0",ci):"—")};
-    Color[] colors={a.main,a.green,a.blue};
-    for(int k=0;k<tabs.Length;k++){
-     float pos=marks[k]*w,span=(marks[k+1]-marks[k])*w;
-     Text(g,labels[k],pos,-1.5f,span-1,14,9.5f,a.dim,1,false,true);
-     Text(g,nums[k],pos,10,span-1,14,11,colors[k],1,false,true);
-    }
-    Activity(g,w,h,v,a,s);return b;
+   var marks=Parts(s);
+   string[] labels={"Token","缓存","tok/s"};
+   Color[] colors={a.main,a.green,a.blue};
+   // Lay out each column once, keeping the label and value on the same
+   // centerline. Shorten a long value before fitting the font; never stretch it.
+   for(int k=0;k<3;k++){
+    float left=marks[k]*w,room=(marks[k+1]-marks[k])*w-1;
+    string value=FitValue(g,v,k,room,sc);
+    Text(g,labels[k],left,-1.5f,room,14,9.5f,a.dim,1,false,true);
+    Text(g,value,left,10,room,14,11,colors[k],1,false,true);
    }
-   for(int i=0;i<tabs.Length;i++){
-    float start=marks[i]*w,span=(marks[i+1]-marks[i])*w,center=start+8;
-    if(PanelPrefs.Live.icons)center=start+span*.5f;
-    string text;Color ink=a.main;
-    if(i==0){
-     using(var p=new Pen(a.dim,1.25f)){p.LineJoin=LineJoin.Round;g.DrawPolygon(p,new[]{new PointF(center-6,y-2.7f),new PointF(center,y-5.6f),new PointF(center+6,y-2.7f),new PointF(center,y+.2f)});
-      for(int j=0;j<2;j++)g.DrawLines(p,new[]{new PointF(center-6,y+.1f+j*3),new PointF(center,y+3+j*3),new PointF(center+6,y+.1f+j*3)});}
-     text=(v.missing+v.damaged>0?"≈":"")+TokenText(v.total,span<64);
-    }else if(i==1){
-     Ring(g,center,y,5.8f,v.hit,a.green,2);using(var p=new Pen(a.green,1.15f))g.DrawLines(p,new[]{new PointF(center-2.5f,y),new PointF(center-.7f,y+1.9f),new PointF(center+2.6f,y-2.1f)});
-     text=P(v.hit);ink=a.green;
-    }else{
-     ink=PanelPrefs.Live.mono?a.main:v.speed>=60?a.green:v.speed<25?a.amber:a.main;
-     Dial(g,center,y,ink,v.speed);
-     text=(v.mode=="estimated"?"≈":"")+F(v.speed,span>79&&v.speed.GetValueOrDefault()<100?" tok/s":" t/s");
-    }
-    if(!PanelPrefs.Live.icons)Text(g,text,start+17,0,span-20,h,12.4f,ink,1,false,true);
-   }
-   Activity(g,w,h,v,a,s);
   }
   return b;
  }

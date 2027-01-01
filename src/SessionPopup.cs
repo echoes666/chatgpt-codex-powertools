@@ -4,7 +4,7 @@ using System.Drawing;
 using System.Windows.Forms;
 
 // One per desktop window, shared by all three triggers. A hidden warm renderer is
-// retained briefly when moving between the chart and a toolbar icon, then released.
+// retained briefly when moving between the chart and the labels, then released.
 internal sealed class PanelHost : IDisposable {
  [DllImport("user32.dll")] static extern bool GetCursorPos(out Point pt);
  [DllImport("gdi32.dll")] static extern IntPtr CreateRoundRectRgn(int left,int top,int right,int bottom,int w,int h);
@@ -21,6 +21,8 @@ internal sealed class PanelHost : IDisposable {
  static long Now{get{return DateTime.UtcNow.Ticks/TimeSpan.TicksPerMillisecond;}}
  public PanelHost(IntPtr parent){host=parent;}
  public void Attach(Strip s){s.Tap=Tap;}
+ // Kept for callers using the earlier hit-test API. Every column now opens statistics.
+ public static bool HitsProject(Spot s,int x,int y){return false;}
  void Tap(int x,int y){
   if(pinned&&requested){Dismiss();return;}
   pinned=true;requested=true;blocked=false;lastInside=lastNear=Now;

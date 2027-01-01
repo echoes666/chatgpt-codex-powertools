@@ -2,8 +2,7 @@
 // lib/dashboard.mjs, lib/native-panels.js. MIT: see LICENSE.powertools.txt.
 import {dbFor,approvedFile,catalog,queryStarts,readFileEvents,rowsFrom,getSamples} from './meter.mjs';
 import {createInterface} from 'node:readline';
-import {createHash} from 'node:crypto';
-import {basename} from 'node:path';
+import {localLabels,projectOrigin,displayProject} from './project-labels.mjs';
 import {openSync,closeSync,fstatSync,readSync} from 'node:fs';
 import {pathToFileURL} from 'node:url';
 import {summarizeSpeedSamples,resolveReqCacheHit} from './powertools.mjs';
@@ -59,7 +58,21 @@ export function currentWeek(now=Date.now()){
  if(!resetAt)throw Error('NO_WEEK');
  return {from:resetAt-WEEK,to:now,resetAt};
 }
-export function period(range,now){
+function localDay(value){
+ if(typeof value!=='string'||!/^\d{4}-\d{2}-\d{2}$/.test(value)||value.startsWith('0000-'))throw Error('INVALID_DATE');
+ const [y,m,d]=value.split('-').map(Number);
+ const date=new Date(value+'T00:00:00');
+ if(date.getFullYear()!==y||date.getMonth()!==m-1||date.getDate()!==d)throw Error('INVALID_DATE');
+ return date;
+}
+export function period(range,now,options={}){
+ if(range===10){
+  const first=localDay(options?.start),last=localDay(options?.end);
+  if(last<first)throw Error('INVALID_DATE');
+  // rowsFrom includes the end instant. Calendar midnights also cover 23/25-hour days.
+  last.setDate(last.getDate()+1);last.setHours(0,0,0,0);
+  return {from:+first,to:+last-1};
+ }
  if(range===9)return currentWeek(now);
  const start=new Date(now);start.setHours(0,0,0,0);const today=+start;
  if(range===0||range===5)return {from:0,to:now};
@@ -88,10 +101,12 @@ function filesFor(range,key,now,from,to){
 }
 let previous;
 export function loadSet(opt,now=Date.now(),progress=()=>{}){
- const range=bound(opt.range,9,1),key=range===0?opt.key:'';
- const {from,to,resetAt}=period(range,now);
- if(!opt.refresh&&previous&&previous.range===range&&previous.key===key&&previous.from===from&&now-previous.now<60000)return previous;
+ const range=bound(opt.range,10,1),key=range===0?opt.key:'';
+ const {from,to,resetAt}=period(range,now,opt);
+ if(opt.mask!==false&&!opt.refresh&&previous&&previous.range===range&&previous.key===key&&previous.from===from&&
+    (range!==10||previous.to===to)&&now-previous.now<60000)return previous;
  const files=filesFor(range,key,now,from,to),seen=new Set(),items=[],origins=new Map();
+ const labels=localLabels(files.map(f=>f.cwd),opt.mask);
  let missing=0,empty=0,broken=0,scanned=0,log,latest=0;
  try{log=dbFor('logs_2')}catch{}
  try{
@@ -105,8 +120,7 @@ export function loadSet(opt,now=Date.now(),progress=()=>{}){
     const times=rows.length?queryStarts(log,f.id,rows[0].at-900000,rows.at(-1).at):[];
     const rates=new Map(getSamples(rows,times).map(s=>[s.at,s]));
     let source=src(f);
-    const name=basename(f.cwd||'').trim();
-    origins.set(scanned,{thread:f.id,project:f.cwd?'项目 '+createHash('sha256').update(f.cwd.toLowerCase()).digest('hex').slice(0,6).toUpperCase():'未归属项目',folder:name&&!/[@\\/:\x00-\x1f]/.test(name)?name.slice(0,58):''});
+    origins.set(scanned,projectOrigin(f,labels));
     for(const r of rows){
      const s=rates.get(r.at);
      items.push({at:r.at,kind:'usage',chat:scanned,source,model:safe(r.model||f.model),requested:r.requested,ttft:r.ttft,fast:r.fast,write:r.cacheWrite||0,total:r.total,input:r.input,cached:r.cached,output:r.output,think:r.reasoning,rate:s?.rate??null,ms:s?.ms??null,estimate:!!s?.estimated});
@@ -117,8 +131,9 @@ export function loadSet(opt,now=Date.now(),progress=()=>{}){
  }finally{log?.close()}
  items.sort((a,b)=>b.at-a.at);
  if(cache.size>700){for(const f of cache.keys()){if(cache.size<=500)break;cache.delete(f)}}
- previous={range,key,now,from,to,resetAt,missing,broken,empty,items,origins};
- return previous;
+ const result={range,key,now,from,to,resetAt,missing,broken,empty,items,origins};
+ if(opt.mask!==false)previous=result;
+ return result;
 }
 const make=()=>({n:0,total:0,input:0,cached:0,output:0,reason:0,measured:0,estimates:0,ms:0,out:0,peak:null,errors:0,retries:0,unclassified:false});
 function add(t,r,useEstimate){
@@ -136,18 +151,22 @@ function finish(t){
  if(t.unclassified){t.input=null;t.cached=null;t.output=null}
  return t;
 }
-export function report(set,opt){
- const start=set.from||set.items.at(-1)?.at||set.to-1000,end=Math.max(set.to,start+1),span=end-start;
+export function report(set,opt={}){
+ const start=set.range===10?set.from:set.from||set.items.at(-1)?.at||set.to-1000,end=Math.max(set.to,start+1),span=end-start;
  const source=bound(opt.source,4),which=bound(opt.model,2000),useEstimate=opt.estimate!==false;
  const sourceItems=set.items.filter(r=>!source||r.source===source);
  const names=[...new Set(sourceItems.map(r=>r.model))].sort();
  const validModel=which<=names.length?which:0;
  const all=validModel?sourceItems.filter(r=>r.model===names[validModel-1]):sourceItems;
  const models=new Map(),chats=new Set(),sum=make(),spark=Array.from({length:32},make);
+ const projects=new Map(),nameFor=r=>displayProject(set.origins?.get(r.chat),opt.mask);
  const heat=Array.from({length:7*42},()=>({n:0,tok:0}));
  const step=Math.max(1,span/heat.length);
  const allRates=[];
  for(const r of all){
+  const project=nameFor(r);
+  if(!projects.has(project))projects.set(project,{...make(),name:project});
+  add(projects.get(project),r,useEstimate);
   if(!models.has(r.model))models.set(r.model,{...make(),name:r.model,index:names.indexOf(r.model)+1,health:Array(32).fill(0)});
   const model=models.get(r.model);const k=Math.min(31,Math.max(0,Math.floor((r.at-start)*32/span)));
   add(sum,r,useEstimate);add(model,r,useEstimate);add(spark[k],r,useEstimate);
@@ -167,7 +186,7 @@ export function report(set,opt){
  else if(filter===3)events=events.filter(r=>r.kind==='usage'&&r.output>0&&r.think>0);
  if(opt.reverse)events=[...events].reverse();
  const per=bound(opt.take,25,10)||10,pages=Math.max(1,Math.ceil(events.length/per)),page=Math.min(pages-1,bound(opt.page,1000000));
- const lines=events.slice(page*per,(page+1)*per).map(r=>({time:dt(r.at),name:r.model,source:r.source,kind:r.kind,
+ const lines=events.slice(page*per,(page+1)*per).map(r=>({time:dt(r.at),name:r.model,source:r.source,kind:r.kind,project:nameFor(r),
   total:r.total,input:r.input,cached:r.cached,output:r.output,think:r.think,hit:pct(r.input,r.cached),rate:useEstimate||!r.estimate?one(r.rate):null,
   ms:useEstimate||!r.estimate?r.ms:null,estimated:r.estimate}));
  const stamp=t=>span>172800000?dt(t,false):new Date(t).toTimeString().slice(0,5);
@@ -175,7 +194,7 @@ export function report(set,opt){
  const rank=[...models.values()].map(finish).sort((a,b)=>b.total-a.total);
  return {ok:true,range:set.range,source,model:validModel,from:dt(start,false),until:dt(end,false),asOf:dt(set.now).slice(-8),
   missing:set.missing,empty:set.empty,broken:set.broken,sessions:chats.size,sum,models:rank,names,series:spark.map(finish),
-  heat,ticks:[0,.25,.5,.75,1].map(x=>stamp(start+span*x)),rows:lines,page,pages,events:events.length};
+  projects:[...projects.values()].map(finish).sort((a,b)=>b.total-a.total),heat,ticks:[0,.25,.5,.75,1].map(x=>stamp(start+span*x)),rows:lines,page,pages,events:events.length};
 }
 if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href){
  const out=v=>process.stdout.write(JSON.stringify(v)+'\n');
@@ -185,6 +204,6 @@ if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href){
   try{
    if(text.length>1200)throw Error('invalid');const opt=JSON.parse(text.replace(/^\ufeff/,''));
    const set=loadSet(opt,Date.now(),opt.progress?out:()=>{});out(report(set,opt))
-  }catch(e){out({ok:false,error:['NO_INDEX','NO_THREAD','MULTI_SCOPE','NO_WEEK'].includes(e?.message)?e.message:'READ_ERROR'})}
+  }catch(e){out({ok:false,error:['NO_INDEX','NO_THREAD','MULTI_SCOPE','NO_WEEK','INVALID_DATE'].includes(e?.message)?e.message:'READ_ERROR'})}
  }
 }

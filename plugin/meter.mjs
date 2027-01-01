@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import {createHash} from 'node:crypto';
 import {blank,observe,childSummary,details} from './details.mjs';
 import {sessionView,childView} from './session-data.mjs';
+import {indicators,latestQuota,tailState} from './indicators.mjs';
 import path from 'node:path';
 import {zstdDecompressSync} from 'node:zlib';
 import {DatabaseSync} from 'node:sqlite';
@@ -55,11 +56,12 @@ function catalog(mode,now){
     // Keep account-specific fields inside the database. Never return them to the client.
     if(mode==='current'&&!exact)fail('NO_THREAD');
     // Older unscoped records must neither block nor join an identified desktop profile.
-    const anchor=exact||db.prepare("SELECT id FROM threads WHERE creator_account_id IS NOT NULL AND creator_user_id IS NOT NULL AND archived=0 AND source IN ('vscode','cli','appServer') ORDER BY updated_at_ms DESC LIMIT 1").get()?.id;
+    const anchor=exact||db.prepare("SELECT id FROM threads WHERE length(trim(creator_account_id))>0 AND length(trim(creator_user_id))>0 AND archived=0 AND source IN ('vscode','cli','appServer') ORDER BY updated_at_ms DESC LIMIT 1").get()?.id;
     if(!anchor)fail('NO_THREAD');
     if(!exact&&db.prepare('SELECT 1 FROM threads WHERE creator_account_id IS NOT NULL AND creator_user_id IS NOT NULL GROUP BY creator_account_id,creator_user_id LIMIT 1 OFFSET 1').get())fail('MULTI_SCOPE');
     const sql='SELECT t.id,t.rollout_path,t.updated_at_ms,t.created_at_ms,t.model,t.source FROM threads t JOIN threads a ON a.id=? AND t.creator_account_id IS a.creator_account_id AND t.creator_user_id IS a.creator_user_id WHERE ';
     if(mode.startsWith('view:')){
+      if(exact&&!db.prepare('SELECT 1 FROM threads WHERE id=? AND length(trim(creator_account_id))>0 AND length(trim(creator_user_id))>0').get(exact))fail('NO_THREAD');
       const digest=mode.substring(5);
       if(!/^[0-9a-f]{64}$/.test(digest))fail('NO_THREAD');
       // The title never leaves this process. A digest is compared against the
@@ -306,9 +308,144 @@ function childVolumes(id,now){
   }catch{}finally{db?.close()}
   return views;
 }
-export function snapshot(mode='auto',ui=false,includeAgents=false){
+// The badge tracks transitions observed in this process only. Never classify
+// the whole history as unread. Watching and opening a thread clears its mark.
+let observed=new Map(),lastPoll=0,scopeKey='',lastWindow=null;
+const unseen=new Set();
+function watch(current,now){
+  const db=dbFor('state_5');if(!db)return 0;
+  try{
+    const account=db.prepare('SELECT creator_user_id,creator_account_id FROM threads WHERE id=?').get(current);
+    if(!account?.creator_account_id||!account.creator_user_id)return 0;
+    const owner=JSON.stringify(account);
+    if(scopeKey!==owner){observed.clear();unseen.clear();lastPoll=0;scopeKey=owner}
+    unseen.delete(current);
+    if(now-lastPoll<5000)return unseen.size;
+    lastPoll=now;
+    const recent=db.prepare("SELECT id,rollout_path,updated_at_ms FROM threads WHERE creator_account_id=? AND creator_user_id=? AND archived=0 AND updated_at_ms>? AND source IN ('vscode','appServer','cli') ORDER BY updated_at_ms DESC LIMIT 48").all(account.creator_account_id,account.creator_user_id,now-1200000);
+    const fresh=new Map();
+    for(const row of recent){
+      const previous=observed.get(row.id);
+      const status=previous?.updated===row.updated_at_ms&&previous.status==='complete'?previous.status:tailState(row,now,approvedFile);
+      if(row.id!==current&&status==='complete'&&['running','waiting'].includes(previous?.status))unseen.add(row.id);
+      if(status==='running')unseen.delete(row.id);
+      fresh.set(row.id,{status,updated:row.updated_at_ms});
+    }
+    observed=fresh;return unseen.size;
+  }catch{return 0}finally{db.close()}
+}
+let lastBranch;
+function branchLabel(row,now){
+  if(lastBranch?.id===row.id&&now-lastBranch.at<5000)return lastBranch.text;
+  lastBranch={id:row.id,at:now,text:''};
+  try{
+    const db=dbFor('state_5');
+    let root;try{root=db.prepare('SELECT cwd FROM threads WHERE id=?').get(row.id)?.cwd}finally{db?.close()}
+    root=root?.replace(/^\\\\\?\\(?=[a-zA-Z]:)/,'');
+    if(!root||!path.isAbsolute(root)||/^[/\\]{2}/.test(root))return '';
+    // A branch hint only needs HEAD. No repository commands, hooks or
+    // file inventories are executed by the background reader.
+    const local=file=>{
+      const stat=fs.lstatSync(file);if(!stat.isFile()||stat.size>2048)throw Error('INVALID_HEAD');
+      return fs.readFileSync(file,'utf8').trim();
+    };
+    for(let i=0;i<32;i++){
+      let meta=path.join(root,'.git');
+      if(fs.existsSync(meta)){
+        const st=fs.lstatSync(meta);
+        if(st.isFile()){
+          const to=/^gitdir: (.+)$/.exec(local(meta))?.[1];
+          if(!to||/^[/\\]{2}/.test(to))return '';
+          meta=path.resolve(root,to);
+          if(!/[\\/]\.git[\\/]worktrees[\\/][^\\/]+$/i.test(meta))return '';
+        }else if(!st.isDirectory())return '';
+        if(!fs.lstatSync(meta).isDirectory())return '';
+        const head=local(path.join(meta,'HEAD'));
+        const branch=/^ref: refs\/heads\/([^\s\x00-\x1f]+)$/.exec(head)?.[1];
+        return lastBranch.text=branch?branch.slice(0,100):/^[\da-f]{40,64}$/i.test(head)?'HEAD':'';
+      }
+      const parent=path.dirname(root);if(parent===root)break;root=parent;
+    }
+  }catch{}
+  return '';
+}
+// No dependency on the full dashboard here. That module imports this
+// worker, and the --inline entry point waits for stdin at module scope.
+export function accountWindows(now=Date.now()){
+  if(home!==path.resolve(process.env.CODEX_HOME||path.join(process.env.USERPROFILE||process.env.HOME,'.codex'))||home.startsWith('\\\\'))return {};
+  if(!fs.existsSync(path.join(home,'state_5.sqlite'))||!fs.lstatSync(path.join(home,'state_5.sqlite')).isFile())return {};
+  const db=dbFor('state_5');if(!db)return {};
+  try{
+    const scopes=db.prepare('SELECT creator_account_id,creator_user_id FROM threads WHERE creator_account_id IS NOT NULL AND creator_user_id IS NOT NULL GROUP BY creator_account_id,creator_user_id LIMIT 2');
+    function scope(){
+      const ids=scopes.all();
+      if(ids.length>1)fail('MULTI_SCOPE');
+      const row=ids[0];
+      if(!row||!String(row.creator_account_id).trim()||!String(row.creator_user_id).trim())return '';
+      return createHash('sha256').update(JSON.stringify(row)).digest('hex');
+    }
+    db.exec('BEGIN');
+    const owner=scope();if(!owner)return {};
+    const current=process.env.CODEX_THREAD_ID;
+    if(current&&!db.prepare('SELECT 1 FROM threads WHERE id=? AND length(trim(creator_account_id))>0 AND length(trim(creator_user_id))>0').get(current))return {};
+    const candidates=db.prepare("SELECT id,rollout_path FROM threads WHERE creator_account_id IS NOT NULL AND creator_user_id IS NOT NULL AND source IN ('vscode','appServer','cli','exec') AND (updated_at_ms>=? OR created_at_ms>=?) AND (created_at_ms IS NULL OR created_at_ms<=?) ORDER BY updated_at_ms DESC LIMIT 24").all(now-604800000,now-604800000,now);
+    db.exec('COMMIT');
+    const root=fs.realpathSync.native(home),rows=[],seen=new Set();
+    for(const row of candidates){
+      try{
+        const file=approvedFile(row.rollout_path);
+        if(!file||file.endsWith('.zst')||seen.has(file)||!row.id)continue;
+        if(!/^(?:sessions|archived_sessions)[\\/]/i.test(path.relative(root,file)))continue;
+        seen.add(file);rows.push({id:row.id,file});
+      }catch{/* Never inspect an unverified location. */}
+    }
+    const result=latestQuota(rows,owner,now);
+    if(scope()!==owner||current!==process.env.CODEX_THREAD_ID)fail('MULTI_SCOPE');
+    return result;
+  }finally{db.close()}
+}
+function attachQuota(base,now,detail=false){
+  const windows=accountWindows(now);
+  const validAt=Math.max(now,Date.now());
+  for(const key of ['week','short']){
+    const b=windows[key];
+    if(b&&b.reset<=validAt)delete windows[key];
+    base[key+'Remaining']=windows[key]?.remaining??null;
+    base[key+'ResetMs']=windows[key]?.reset??null;
+  }
+  if(detail&&base.session&&(windows.week||windows.short))base.session.quota=windows;
+  return base;
+}
+function quotaOnly(now){return attachQuota({ok:false,error:'NO_THREAD'},now)}
+function extras(base,row,flags,now){
+  if(flags.includes('g'))base.gitLabel=branchLabel(row,now);
+  else lastBranch=null;
+  if(flags.includes('b')){
+   base.badge=watch(row.id,now);
+   if(base.badge)base.unread=Array.from(unseen).slice(-120).map(id=>createHash('sha256').update(id).digest('hex').slice(0,20));
+  }
+  else if(lastPoll){observed.clear();unseen.clear();lastPoll=0;scopeKey=''}
+  if(flags.includes('h')||flags.includes('q'))attachQuota(base,now,flags.includes('q'));
+  if(!flags.includes('c')){lastWindow=null;return}
+  try{
+    const file=approvedFile(row.rollout_path);if(!file)return;
+    const st=fs.statSync(file),key=row.id+'-'+st.ino+'-'+st.size+'-'+st.mtimeMs;
+    if(lastWindow?.key!==key)lastWindow={key,...indicators({file,id:row.id},now)};
+    const {context}=lastWindow;
+    if(context){
+      base.contextPct=Math.round(Math.min(100,context.used*100/context.window)*10)/10;
+      base.session.context=context;
+    }
+  }catch{}
+}
+export function snapshot(mode='auto',ui=false,includeAgents=false,flags=''){
   const now=Date.now();
-  const {list,files,key,scope,children}=catalog(mode,now);
+  if(mode==='quota')return quotaOnly(now);
+  const allowQuotaOnly=mode.startsWith('view:')&&flags.includes('h');
+  let selection;
+  try{selection=catalog(mode,now)}
+  catch(error){if(allowQuotaOnly&&error?.message==='NO_THREAD')return quotaOnly(now);throw error}
+  const {list,files,key,scope,children}=selection;
   const groups=[],seenPaths=new Set();let missing=0,damaged=0;
   for(const row of files){
     try{
@@ -321,7 +458,10 @@ export function snapshot(mode='auto',ui=false,includeAgents=false){
       damaged+=s.broken;groups.push({id:row.id,rows,stats:s.stats,busy:!!s.busy&&now-Math.max(s.anchor,s.prev||0)<900000});
     }catch{missing++}
   }
-  if(!groups.length&&missing)fail('UNREADABLE');
+  if(!groups.length&&missing){
+    if(allowQuotaOnly)return quotaOnly(now);
+    fail('UNREADABLE');
+  }
   let db=null,summary;
   try{db=dbFor('logs_2')}catch{}
   try{
@@ -335,6 +475,7 @@ export function snapshot(mode='auto',ui=false,includeAgents=false){
       if(mode.startsWith('view:')){
         const agents=includeAgents&&children?.count?childVolumes(g.id,now):[];
         summary.session=sessionView(summary.detail,summary,rows,samples,agents);
+        extras(summary,files[0],flags,now);
       }
     }
   }finally{db?.close()}
@@ -343,8 +484,8 @@ export function snapshot(mode='auto',ui=false,includeAgents=false){
   else delete out.history;
   return out;
 }
-function report(mode,ui=false,agents=false){
-  try{return snapshot(mode,ui,agents)}
+function report(mode,ui=false,agents=false,flags=''){
+  try{return snapshot(mode,ui,agents,flags)}
   catch(err){const code=['NO_INDEX','NO_THREAD','MULTI_SCOPE','UNREADABLE'].includes(err?.message)?err.message:'READ_ERROR';return {ok:false,error:code}}
 }
 if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href){
@@ -353,8 +494,10 @@ if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href){
     for await(const raw of input){
       const cmd=raw.replace(/^\uFEFF/,'').trim();
       if(cmd==='quit')break;
-      if(!/^(?:view|detail):[a-f0-9]{64}$/.test(cmd)){console.log('{"ok":false,"error":"COMMAND"}');continue}
-      const data=report(cmd.replace(/^detail:/,'view:'),false,cmd.startsWith('detail:'));
+      if(cmd==='quota'){console.log(JSON.stringify(report('quota')));continue}
+      const match=/^(view|detail):([a-f0-9]{64})(?::([cqhbg]{1,5}))?$/.exec(cmd);
+      if(!match){console.log('{"ok":false,"error":"COMMAND"}');continue}
+      const data=report('view:'+match[2],false,match[1]==='detail',match[3]||'');
       // Return only numerical session metrics. Keep the live working set small.
       if(stores.size>6)stores.delete(stores.keys().next().value);
       console.log(JSON.stringify(data));

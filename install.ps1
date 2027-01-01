@@ -42,7 +42,12 @@ foreach($entry in $manifest){
  $file=Get-Item -Force -LiteralPath (Join-Path $package $n)
  if($file.LinkType -or $file.PSIsContainer -or (Get-FileHash -LiteralPath $file.FullName).Hash -ne $entry.sha256){throw 'Build output changed.'}
 }
-foreach($name in 'CodexMeterBar.exe','MeterHost.exe','PowerTools/stats.js','PowerTools/management.js','PowerTools/beam.js','PowerTools/beam.html','PowerTools/beam.css','meter.mjs','.codex-plugin/plugin.json','node-runtime.txt'){
+foreach($name in 'CodexMeterBar.exe','MeterHost.exe','PowerTools/stats.js','PowerTools/management.js','PowerTools/beam.js','PowerTools/beam.html','PowerTools/beam.css','meter.mjs','.codex-plugin/plugin.json','node-runtime.txt',
+ 'PowerTools/setting-rules.js','PowerTools/workspace.js','PowerTools/workspace.css','PowerTools/agy-panels.js','PowerTools/amounts.js','PowerTools/dictionaries.js','PowerTools/calendar.js','PowerTools/docx-vendor.js',
+ 'workspace.mjs','assistant.mjs','conversations.mjs','devices.mjs','remote.mjs','indicators.mjs','services.mjs','office.mjs','currency.mjs','sync-format.mjs','webdav-client.mjs','ai-provider.mjs',
+ 'offline.mjs','translate-local.py','language-hashes.json','language-rules.mjs','PowerTools/enhance-keys.js','PowerTools/appearance.js','PowerTools/motion.js',
+ 'project-labels.mjs','quota-page.mjs',
+ 'assist-rules.mjs','themes.mjs','html-assets.mjs','custom-css-themes.mjs','atomic-fs.mjs'){
  if(!$names.Contains($name)){throw 'Incomplete plugin package.'}
 }
 $market=Join-Path $InstallRoot '.agents\plugins'
@@ -60,6 +65,20 @@ $settings=@{mcpServers=@{'local-meter'=@{command=(Join-Path $target 'MeterHost.e
 $settings|ConvertTo-Json -Depth 6|Set-Content -LiteralPath "$target\.mcp.json" -Encoding utf8NoBOM
 $verified=Get-Content -Raw -LiteralPath "$target\.mcp.json"|ConvertFrom-Json
 if($verified.mcpServers.'local-meter'.command -ne "$target\MeterHost.exe"){throw 'Invalid broker path.'}
+if(Test-Path -LiteralPath "$base\language-files.json"){
+ $records=Get-Content -LiteralPath "$base\language-files.json" -Raw |ConvertFrom-Json
+ $language=Join-Path $InstallRoot 'LanguageData\v1'
+ if($records.Count -ne 13){throw 'Incorrect optional language inventory'}
+ foreach($item in $records){
+  if($item.path -cnotmatch '^(?:python-runtime\.txt|(?:en_zh|zh_en)/(?:README\.md|metadata\.json|sentencepiece\.model|model/(?:config\.json|model\.bin|shared_vocabulary\.json)))$'){throw 'Unexpected optional asset'}
+  $src=Join-Path "$base\offline-language" $item.path
+  if((Get-FileHash -LiteralPath $src).Hash -ne $item.sha256 -or (Get-Item -LiteralPath $src).LinkType){throw 'Language pack mismatch'}
+  $file=Join-Path $language $item.path
+  [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($file))
+  [io.file]::Copy($src,$file,$false)
+  if((Get-FileHash -LiteralPath $file).Hash -ne $item.sha256){throw 'Language install mismatch'}
+ }
+}
 if($StageOnly){Write-Host 'Staging verified. No plugin registration or UI launch.';return}
 $marketResult=& $CodexExecutable plugin marketplace add $InstallRoot --json
 if($LASTEXITCODE){throw 'Unable to register the local plugin marketplace.'}

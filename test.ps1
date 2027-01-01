@@ -9,11 +9,13 @@ $node=(Get-Command -CommandType Application node.exe|Select-Object -First 1).Sou
 $tests=Join-Path $PSScriptRoot 'tests'
 $oldHome=$env:CODEX_HOME
 $oldThread=$env:CODEX_THREAD_ID
+$oldLanguageRoot=$env:PT_LANGUAGE_ROOT
 Push-Location -LiteralPath $dir
 try{
  $env:CODEX_HOME=$dir
  $env:CODEX_THREAD_ID=$null
- foreach($check in 'usage','view','scopes','index'){
+ $env:PT_LANGUAGE_ROOT=if(Test-Path -LiteralPath "$build\offline-language\python-runtime.txt"){Join-Path $build 'offline-language'}else{$null}
+ foreach($check in 'usage','view','scopes','index','preferences','prices','race','chat-boundaries','transfer','offline','themes','workspace','project-labels','quota-page','view-memory'){
   $entry=if($check -in 'view','scopes'){Join-Path $package 'meter.mjs'}else{$package}
   & $node --no-warnings (Join-Path $tests "$check.mjs") $entry
   if($LASTEXITCODE){throw "Failed suite $check"}
@@ -26,6 +28,7 @@ try{
   }
   Copy-Item -LiteralPath (Join-Path $package 'PowerTools') -Destination $dir -Recurse
   Get-ChildItem -LiteralPath $package -File -Filter '*.mjs' |Copy-Item -Destination $dir
+  Copy-Item -LiteralPath "$package\translate-local.py","$package\language-hashes.json" -Destination $dir
   $fx=Join-Path $env:windir 'Microsoft.NET\Framework64\v4.0.30319'
   $exe=Join-Path $dir 'PopupSpec.exe'
   & "$fx\csc.exe" /nologo /codepage:65001 /utf8output /target:winexe /platform:x64 /optimize+ "/win32manifest:$PSScriptRoot\src\inline.manifest" /reference:System.Drawing.dll /reference:System.Windows.Forms.dll /reference:System.Web.Extensions.dll "/reference:$dir\Microsoft.Web.WebView2.Core.dll" "/out:$exe" "$tests\PopupSpec.cs"
@@ -47,10 +50,21 @@ try{
   if(!$effect.WaitForExit(48000)){throw 'Beam test timed out.'}
   Get-Content -LiteralPath "$dir\beam-test.txt" -Encoding utf8
   if($effect.ExitCode){throw 'Beam test failed.'}
+  $suite=Join-Path $dir 'SuiteSpec.exe'
+  & "$fx\csc.exe" /nologo /codepage:65001 /utf8output /target:winexe /platform:x64 /optimize+ "/win32manifest:$PSScriptRoot\src\inline.manifest" /reference:System.Drawing.dll /reference:System.Windows.Forms.dll /reference:System.Web.Extensions.dll "/reference:$dir\Microsoft.Web.WebView2.Core.dll" "/out:$suite" "$tests\SuiteSpec.cs"
+  if($LASTEXITCODE){throw 'Suite test compilation failed.'}
+  $demo=& $node --no-warnings "$tests\fixture.mjs" $package --dashboard --suite --peer
+  if($LASTEXITCODE -or [IO.Path]::GetDirectoryName($demo) -ne $dir){throw 'Workspace fixture failed.'}
+  $env:CODEX_HOME=$demo
+  $testProc=Start-Process -FilePath $suite -WorkingDirectory $dir -WindowStyle Hidden -PassThru
+  if(!$testProc.WaitForExit(99000)){throw 'Suite test timed out.'}
+  Get-Content -LiteralPath "$dir\suite-check.txt" -Encoding utf8
+  if($testProc.ExitCode){throw 'Suite test failed.'}
  }
 }finally{
  $env:CODEX_HOME=$oldHome
  $env:CODEX_THREAD_ID=$oldThread
+ $env:PT_LANGUAGE_ROOT=$oldLanguageRoot
  Pop-Location
 }
 Write-Host 'Tests passed.'

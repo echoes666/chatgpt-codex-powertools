@@ -14,6 +14,10 @@
 .text-foreground{color:var(--foreground)}.text-secondary-foreground{color:var(--secondary-foreground)}.text-muted-foreground{color:var(--muted-foreground)}.bg-secondary{background:var(--secondary)}.rounded-full{border-radius:999px}[class~="h-[16px]"]{height:16px}
 .pt-fold>button{width:100%;padding:5px 8px;border-radius:6px;display:flex;align-items:center;justify-content:space-between;font-weight:var(--agy-fw-medium);color:var(--foreground)}.pt-fold>button:hover{background:var(--secondary)}.pt-fold>button[aria-expanded=true] .agy-ctx-chevron{transform:rotate(90deg)}
 .pt-tip-pop{max-width:245px}.pt-fold-body{padding-left:7px}
+.pt-indicators{padding:6px 8px 3px;margin:6px 0 0;border-top:1px solid var(--border)}
+.pt-indicator{display:flex;align-items:center;gap:6px;font-size:12px;line-height:24px;color:var(--foreground)}
+.pt-indicator b{margin-left:auto;font-variant-numeric:tabular-nums;font-weight:var(--agy-fw-medium)}
+.pt-indicator[data-testid=pt-popup-context] svg{transform:rotate(-90deg)}
 @media(prefers-reduced-motion:no-preference){
  @keyframes detail-in{from{opacity:.65;transform:translate3d(0,3px,0)}to{opacity:1;transform:none}}
  :host([data-motion]) :is(.pt-fold-body,.agy-stats-models-list){animation:detail-in 135ms cubic-bezier(.2,.8,.3,1)}
@@ -21,4 +25,4 @@
 }
 :host(:not([data-motion])) *{animation:none!important;transition:none!important}
 </template></head>
-<body><div id="stats"></div><script src="management.js"></script><script src="stats.js"></script></body></html>
+<body><div id="stats"></div><script src="management.js"></script><script src="appearance.js"></script><script src="dictionaries.js"></script><script src="amounts.js"></script><script src="stats.js"></script></body></html>

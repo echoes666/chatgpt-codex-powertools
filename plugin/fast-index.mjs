@@ -1,9 +1,10 @@
 // Read-only bounded rollup index. Only numeric fields, model labels and opaque
 // file fingerprints pass between the panel worker and the application. No disk files.
 import fs from 'node:fs';
-import {basename} from 'node:path';
+import {localLabels,projectOrigin} from './project-labels.mjs';
 import {createHash} from 'node:crypto';
-import {availableParallelism} from 'node:os';
+import {availableParallelism,freemem} from 'node:os';
+import {currentScope} from './conversations.mjs';
 import {isMainThread,Worker,workerData,parentPort} from 'node:worker_threads';
 import {deflateRawSync,inflateRawSync} from 'node:zlib';
 import {filesFor,period,src} from './board.mjs';
@@ -15,7 +16,15 @@ let memo=new Map();
 // Short-lived incremental parser states for files that are still being
 // appended. These never enter freeze(), a browser message or a disk cache.
 const cursors=new Map();
-let cursorRows=0;
+let cursorRows=0,owner='';
+function checkOwner(expected){
+ let id='';
+ try{id=currentScope()}finally{
+  if(id!==owner||!id){memo.clear();cursors.clear();cursorRows=0;owner=id}
+ }
+ if(expected&&expected!==id)throw Error('MULTI_SCOPE');
+ return id;
+}
 function remember(job,state){
  const key=job.path,old=cursors.get(key);
  if(old){cursorRows-=old.weight;cursors.delete(key)}
@@ -33,7 +42,7 @@ export function adopt(text){
  try{
   if(!text||text.length>MaxBytes)return false;
   const a=JSON.parse(inflateRawSync(Buffer.from(text,'base64'),{maxOutputLength:MaxDecoded}));
-  if(a.v!==2||!Number.isSafeInteger(a.when)||a.when>Date.now()+1000||a.when<Date.now()-3600000||!Array.isArray(a.files)||a.files.length>2000)return false;
+  if(a.scope!==checkOwner()||a.v!==2||!Number.isSafeInteger(a.when)||a.when>Date.now()+1000||a.when<Date.now()-3600000||!Array.isArray(a.files)||a.files.length>2000)return false;
   let count=0;
   for(const [k,v] of a.files){
    if(!/^[0-9a-f]{64}$/.test(k)||!Array.isArray(v)|| (count+=v.length)>MaxRows)return false;
@@ -49,7 +58,8 @@ export function freeze(){
    if(files.length>=2000||n+v.length>MaxRows)break;
    files.push([k,v]);n+=v.length;
   }
-  const b=JSON.stringify({v:2,when:Date.now(),files});
+  if(!owner||checkOwner(owner)!==owner)return '';
+  const b=JSON.stringify({v:2,scope:owner,when:Date.now(),files});
   if(b.length>MaxDecoded)return '';
   const text=deflateRawSync(b,{level:1}).toString('base64');
   return text.length<=MaxBytes?text:'';
@@ -91,10 +101,12 @@ function pool(jobs,now){
  });
 }
 export async function fastSet(opt={},now=Date.now(),progress=()=>{}){
+ const scope=checkOwner();
  const range=Number.isInteger(opt.range)&&opt.range>=0&&opt.range<=9?opt.range:1;
  const {from,to,resetAt}=period(range,now),key=range===0?opt.key:'';
  // Recheck scope and canonical paths on every open, even if an in-memory index exists.
  const files=filesFor(range,key,now,from,to),seen=new Set(),entries=new Map(),origins=new Map(),pending=[],next=new Map(),items=[];
+ const labels=localLabels(files.map(f=>f.cwd),opt.mask);
  const ready=new Map(),active=[];let missing=0,empty=0,broken=0,totalBytes=0,hits=0,retained=0;
  for(let i=0;i<files.length;i++){
   const f=files[i];
@@ -103,9 +115,9 @@ export async function fastSet(opt={},now=Date.now(),progress=()=>{}){
    if(!path){if(f.tokens_used===0)empty++;else missing++;continue}
    if(seen.has(path))continue;seen.add(path);
    const stat=fs.statSync(path),fingerprint=safeStat(path,f.id,stat);
-   const name=basename(f.cwd||'').trim(),slot=i+1;
+   const slot=i+1;
    entries.set(fingerprint,{slot,label:model(f.model)||'未记录',source:src(f)});
-   origins.set(slot,{thread:f.id,project:f.cwd?'项目 '+sig(f.cwd.toLowerCase()).slice(0,6).toUpperCase():'未归属项目',folder:name&&!/[@\\/:\x00-\x1f]/.test(name)?name.slice(0,58):''});
+   origins.set(slot,projectOrigin(f,labels));
    const old=memo.get(fingerprint);
    if(old){ready.set(fingerprint,{key:fingerprint,entries:old,stable:true});hits++}
    else{
@@ -116,7 +128,9 @@ export async function fastSet(opt={},now=Date.now(),progress=()=>{}){
    }
   }catch{missing++}
  }
- const lanes=(totalBytes>104857600&&pending.length>=8)?Math.max(1,Math.min(4,Math.floor(availableParallelism()/3))):1;
+ const free=freemem()/1073741824;
+ const budget=free<2?1:free<4?2:free<6?4:totalBytes>1073741824&&pending.length>=64?8:4;
+ const lanes=(totalBytes>104857600&&pending.length>=8)?Math.max(1,Math.min(budget,Math.floor(availableParallelism()/4))):1;
  const pools=Array.from({length:lanes},()=>({bytes:0,jobs:[]}));
  for(const job of pending.sort((a,b)=>b.bytes-a.bytes)){
   pools.sort((a,b)=>a.bytes-b.bytes);pools[0].jobs.push(job);pools[0].bytes+=job.bytes;
@@ -156,5 +170,6 @@ export async function fastSet(opt={},now=Date.now(),progress=()=>{}){
   }
   memo=next;
  }
- return {range,key,now,from,to,resetAt,missing,broken,empty,items,origins,hits,scanned:pending.length+active.length,continued:active.length,lanes};
+ checkOwner(scope);
+ return {range,key,now,from,to,scope,resetAt,missing,broken,empty,items,origins,hits,scanned:pending.length+active.length,continued:active.length,lanes};
 }

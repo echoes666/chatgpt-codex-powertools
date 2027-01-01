@@ -1,8 +1,11 @@
 // Host services used by the upstream component. The view is isolated from both clients.
 let options={language:'zh-CN',tokenUnit:'auto',subagentTelemetry:true},sparklineIdSeq=0;
-const t=v=>v, uiText=(zh,en)=>options.language==='en'?en:zh;
+const t=v=>globalThis.__ptTranslate(v,options.language);
+const uiText=(zh,en)=>globalThis.__agyI18n?.uiText(zh,en,options.language)||zh;
 const useRevision=()=>{},currentId=()=>'local',stateForConversation=()=>null;
-const activeCurrencyCode=()=>'USD',currencyMeta={USD:{symbol:'$',decimals:2}},activeFxRateFor=()=>1;
+const currencyMeta=globalThis.__agyCurrencyMeta||{USD:{symbol:'$',decimals:2}};
+const activeCurrencyCode=()=>Object.hasOwn(currencyMeta,options.currency)?options.currency:'USD';
+const activeFxRateFor=c=>c==='USD'?1:globalThis.__ptMoney?.isValidFxRate(options.rates?.[c],c)?options.rates[c]:currencyMeta[c].fallback;
 const subagentList=[],subagentStats=new Map();
 globalThis.__agyDashboard=dashboard;
 function dq({name,size}){

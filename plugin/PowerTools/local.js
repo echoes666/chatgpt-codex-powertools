@@ -4,7 +4,10 @@
 const bridge=window.chrome?.webview;
 const host=document.getElementById('pt-page'),info=document.getElementById('status'),notice=document.getElementById('notice');
 const shadow=host.attachShadow({mode:'open'});const base=document.createElement('div');base.style.cssText='margin:32px 28px;font-size:14px';base.textContent='Powertools · 正在连接本地数据…';shadow.append(base);
-let page=0,preset='today',theme='dark',filter=null,data=null,view=null,prefs={},timer=null,loading=false,delayed=false,drilled=false;
+let page=0,preset='weeklyQuota',theme='dark',filter=null,data=null,view=null,prefs={},timer=null,loading=false,drilled=false;
+// The host serializes reads. Keep the one outstanding request separate from
+// the latest intent and from the immutable base the view actually accepted.
+let flight=null,latest=null,accepted=null,lastVersion=0,paint=0;
 let periodTimer=null,freshUntil=0;
 const empty=()=>({rows:[],errors:[],catalog:[],prices:{},asOf:Date.now(),sessions:0});
 const isPeriod=()=>preset==='weeklyQuota'&&(page===0||drilled);
@@ -18,6 +21,10 @@ function memo(table,key,compute){
  return table.get(key);
 }
 const cache=globalThis.__ptCache={
+ reprice(){
+  if(data)projected.delete(data);
+  if(latest?.preparing)projected.delete(latest.preparing);
+ },
  project:(x,convert)=>memo(projected,x,v=>({...convert(v,v.prices||{}),asOf:v.asOf+1})),
  summary(rows,range,models,source){
   if(source!=='all'||models?.length)return stats.summarizeRequests(rows,range,models,{source});
@@ -32,12 +39,16 @@ const cache=globalThis.__ptCache={
 };
 const yieldPage=()=>globalThis.scheduler?.yield?.()||new Promise(r=>setTimeout(r,0));
 let warmJob,warmDelay;
-function warmRequests(snapshot){
+function cancelWarmup(){
  clearTimeout(warmDelay);
- if(warmJob)cancelIdleCallback(warmJob);
- if(!window.requestIdleCallback||page!==0||snapshot.rows.length<1500||snapshot.rows.length>50000||
+ if(warmJob!=null)window.cancelIdleCallback?.(warmJob);
+ warmJob=warmDelay=null;
+}
+function warmRequests(snapshot){
+ cancelWarmup();
+ if(prefs.enabled===false||prefs.preload===false||!window.requestIdleCallback||page!==0||snapshot.rows.length<1500||snapshot.rows.length>50000||
     prefs.days!==1||snapshot.rangeId!==1)return;
- const stale=()=>data!==snapshot||document.hidden||page!==0||loading;
+ const stale=()=>prefs.enabled===false||prefs.preload===false||data!==snapshot||document.hidden||page!==0||loading;
  warmDelay=setTimeout(()=>{
   if(stale())return;
   warmJob=requestIdleCallback(async()=>{
@@ -49,9 +60,9 @@ function warmRequests(snapshot){
   },{timeout:600});
  },205);
 }
-async function prepare(snapshot,which,range){
+async function prepare(snapshot,which,range,request){
  if(!view||snapshot.rows.length<1500)return;
- const stale=()=>snapshot!==data||which!==page||range!==preset;
+ const stale=()=>request!==latest||which!==page||range!==preset;
  const d=cache.project(snapshot,view.project);
  await yieldPage();if(stale())return;
  if(which===1){view.prepareEvents(d.requests);await yieldPage();if(!stale())cache.routing(d.requests);await yieldPage();return}
@@ -70,17 +81,31 @@ function resetBoundary(){
  periodTimer=setTimeout(()=>{
   if(!isPeriod())return;
   if(periodReady()){resetBoundary();return}
-  data=empty();freshUntil=0;draw();load(true);
+  if(prefs.enabled===false){clearData(true);draw();info.textContent='周期已结束，请手动刷新';return}
+  clearData(true);load(true,true);draw();
  },Math.max(1,data.cycle.resetAt-Date.now()+20));
 }
 const send=(action,extra={})=>bridge?.postMessage(JSON.stringify({action,...extra}));
 function tip(text){notice.textContent=text;notice.hidden=false}
+const historyFailure='筛选未能保存在本机，下次打开时可能仍显示以前的选择。';
+function historyNotice(failed){
+ if(failed)tip(historyFailure);
+ else if(notice.textContent===historyFailure)notice.hidden=true;
+}
+function requestClose(){
+ const close=globalThis.__ptSuite?.requestClose;
+ if(typeof close==='function')return close();
+ send('close');
+}
 notice.onclick=()=>notice.hidden=true;
-document.getElementById('back').onclick=()=>send('close');
+document.getElementById('back').onclick=requestClose;
 window.addEventListener('error',()=>{info.textContent='页面载入失败';send('fault')});
-window.addEventListener('keydown',e=>{if(e.key!=='Escape')return;
+window.addEventListener('keydown',e=>{if(e.key!=='Escape'||e.defaultPrevented||e.isComposing)return;
  if(!notice.hidden){notice.hidden=true;return}
- const element=shadow.activeElement;if(element?.matches('input,textarea')||shadow.querySelector('[role=menu],[role=dialog],[role=listbox]'))return;send('close');
+ const element=shadow.activeElement;
+ if(element?.matches('input,textarea')||shadow.querySelector(':popover-open')||
+    Array.from(shadow.querySelectorAll('[role=menu],[role=dialog],[role=listbox]')).some(node=>node.getClientRects().length))return;
+ requestClose();
 });
 function appearance(){
  document.documentElement.style.colorScheme=prefs.theme==='system'?theme:(prefs.theme||theme);
@@ -91,23 +116,70 @@ function save(){
  localStorage.setItem('ptDays',String(prefs.days));
  localStorage.setItem('ptInterval',String(prefs.interval));
 }
-function safePreferences(){
+function safePreferences(event){
  const next=JSON.parse(localStorage.getItem('ptPreferences')||'{}');
- const reload=['cli','includeChildren','estimate','mask','days'].some(k=>prefs[k]!==next[k]);
- prefs=next;save();send('preferences',{prefs});appearance();schedule();if(reload)load(true);
+ if(typeof next.mask==='boolean'&&prefs.mask!==next.mask)next.maskExplicit=true;
+ if(typeof next.composerQuotaHalo==='boolean'&&prefs.composerQuotaHalo!==next.composerQuotaHalo)next.composerQuotaHaloExplicit=true;
+ if(typeof next.sidebarRunningBeam!=='boolean')next.sidebarRunningBeam=prefs.sidebarRunningBeam;
+ next.sidebarRunningBeamExplicit=prefs.sidebarRunningBeamExplicit===true||next.sidebarRunningBeamExplicit===true||next.sidebarRunningBeam!==prefs.sidebarRunningBeam;
+ next.sidebarPaletteExplicit=prefs.sidebarPaletteExplicit===true||next.sidebarPaletteExplicit===true;
+ if(!event?.detail?.committed&&!next.sidebarPaletteExplicit&&next.suiteJson!==prefs.suiteJson){
+  const color=globalThis.__ptRules.normalize(next).extra.sidebarPalette;
+  if(color&&color!==globalThis.__ptRules.normalize(prefs).extra.sidebarPalette)next.sidebarPaletteExplicit=true;
+ }
+ const reload=['cli','includeChildren','estimate','mask','days','devices','peerT3','peerOrca','peerAcp','peerSafety'].some(k=>prefs[k]!==next[k]);
+ const pausing=prefs.enabled!==false&&next.enabled===false;
+ prefs=next;save();
+ if(!event?.detail?.committed)send('preferences',{prefs});
+ appearance();schedule();
+ if(pausing||reload&&prefs.enabled===false){
+  // Discard pending automatic results. Keep the host read slot until its reply
+  // arrives, so an explicit refresh can still queue behind it without a race.
+  latest=null;loading=false;clearData(true);
+  if(pausing){page=5;drilled=false;filter=null}
+  draw();return;
+ }
+ if(reload){
+  // Do not display or reuse old labels/peer rows under new privacy preferences.
+  clearData(true);load(true,true);draw();
+ }else if(data)updateStatus();
 }
 document.addEventListener('pt-preferences',safePreferences);
 function schedule(){
  clearInterval(timer);
- if([15,30,60].includes(prefs.interval))timer=setInterval(()=>{if(!document.hidden&&!loading&&[0,1,2].includes(page))load(true)},prefs.interval*1000);
+ if(prefs.enabled===false||prefs.preload===false)cancelWarmup();
+ if(prefs.enabled===false||globalThis.__ptSuite?.toolOnly?.())return;
+ if([15,30,60].includes(prefs.interval))timer=setInterval(()=>{if(prefs.enabled!==false&&!document.hidden&&!loading&&[0,1,2].includes(page))load(true)},prefs.interval*1000);
+}
+function clearData(dropBase=false){
+ data=empty();freshUntil=0;if(dropBase)accepted=null;
+}
+function query(){
+ return {preset,days:prefs.days,devices:!!prefs.devices,peerT3:!!prefs.peerT3,peerOrca:!!prefs.peerOrca,peerAcp:prefs.peerAcp!==false,peerSafety:!!prefs.peerSafety,mask:prefs.mask===true,estimate:prefs.estimate!==false,
+  cli:prefs.cli!==false,children:prefs.includeChildren!==false,eventPage:!drilled&&(page===1||page===2)};
+}
+function matches(request){
+ const q=query();return request&&Object.keys(q).every(k=>q[k]===request.query[k]);
+}
+function dispatch(){
+ if(flight||!latest)return;
+ flight=latest;
+ send('read',{...flight.query,baseVersion:flight.full?0:accepted?.version||0,refresh:flight.refresh,progress:true});
 }
 function load(refresh=false,full=false){
- if(loading){delayed=true;return}
- loading=true; info.textContent='正在整理本机记录…';
- send('read',{preset,baseVersion:full?0:data?.version||0,days:prefs.days,mask:prefs.mask!==false,estimate:prefs.estimate!==false,cli:prefs.cli!==false,children:prefs.includeChildren!==false,refresh,eventPage:!drilled&&(page===1||page===2),progress:true})
+ if(globalThis.__ptSuite?.toolOnly?.())return;
+ latest={query:query(),refresh:refresh||!!latest?.refresh,full:full||!!latest?.full};
+ loading=true;info.textContent='正在整理本机记录…';dispatch();
+}
+function showPage(reusable){
+ if(!reusable)clearData();
+ // A visible cached page can still have an incompatible result on its way.
+ if(latest ? !matches(latest) : !reusable)load();
+ draw();
 }
 const customCSS=':host{display:block;box-sizing:border-box;overflow:hidden} .pt-page{min-height:0!important;height:100%!important;color:var(--foreground);background:var(--background)}.pt-content{min-height:0;overflow:auto}.pt-body{min-height:0}.pt-page[data-motion=false] *{animation:none!important;transition:none!important}:host([data-compact]) .pt-card-head{padding-top:9px!important;padding-bottom:5px!important}:host([data-compact]) .pt-table td{padding-top:5px!important;padding-bottom:5px!important}:host([data-compact]) .pt-stack{gap:9px!important}:host([data-compact]) .pt-metric{padding:10px 14px!important} .pt-usage-info{white-space:normal}';
 function draw(){
+ if(globalThis.__ptSuite?.toolOnly?.())return;
  if(!data)return;
  globalThis.localRange=preset;
  host.toggleAttribute('data-await-cycle',page===0&&isPeriod()&&!periodReady());
@@ -124,66 +196,148 @@ function draw(){
     .pt-page[data-motion=true] .pt-content{animation:local-content-in 145ms cubic-bezier(.2,.8,.3,1)}
    }
    @media (max-width:980px){
-    .pt-page .pt-table.pt-requests{min-width:746px!important;width:100%!important;font-size:12.5px}
+    .pt-page .pt-table.pt-requests{min-width:690px!important;width:100%!important;font-size:12.5px}
     .pt-page .pt-table.pt-requests :is(th,td){padding:8px 5px!important}
     .pt-requests col:nth-child(1){width:138px!important}.pt-requests col:nth-child(3){width:63px!important}.pt-requests col:nth-child(4){width:84px!important}
     .pt-requests col:nth-child(5){width:62px!important}.pt-requests col:nth-child(6){width:72px!important}.pt-requests col:nth-child(7){width:81px!important}
     .pt-requests col:nth-child(8){width:63px!important}.pt-requests col:nth-child(9){width:68px!important}
     .pt-requests :is(td,th):first-child{white-space:normal!important}
    }
-   @media (max-width:690px){.pt-body{padding-inline:12px!important}.pt-content{overscroll-behavior:contain}}
-  `);shadow.adoptedStyleSheets=[extra];
+   @media (max-width:810px){
+    .pt-page .pt-table.pt-requests{display:block;min-width:0!important;max-width:100%!important;width:100%!important;table-layout:auto}
+    .pt-requests colgroup{display:none!important}.pt-requests thead{position:absolute!important;width:1px;height:1px;clip-path:inset(100%);overflow:hidden}
+    .pt-requests tbody{display:block;width:100%;min-width:0}
+    .pt-requests tbody tr{display:grid!important;height:auto!important;grid-auto-rows:max-content;row-gap:2px;grid-template-columns:repeat(6,minmax(0,1fr));min-width:0;padding:5px 6px 9px;align-items:start;background:var(--card);border-bottom:1px solid var(--border)}
+    .pt-page .pt-table.pt-requests tbody td{height:auto!important;min-width:0!important;width:auto!important;max-width:none!important;display:flex!important;align-items:flex-start;flex-direction:column;white-space:normal!important;overflow-wrap:anywhere;text-align:left!important;padding:6px 6px!important;border:none!important;gap:2px}
+    .pt-requests tbody td:nth-child(-n+3){grid-column:span 2}
+    .pt-requests tbody td::before{content:attr(data-pt-label);font-size:11px;color:var(--muted-foreground);font-weight:450;line-height:1.4}
+    .pt-requests tbody td>*{max-width:100%}.pt-requests .pt-model-cell{flex-wrap:wrap!important}
+   }
+   @media (max-width:620px){.pt-requests tbody td:nth-child(n+4){grid-column:span 2}.pt-body{padding-inline:12px!important}.pt-content{overscroll-behavior:contain}}
+   @media (max-width:405px){.pt-requests tbody td:nth-child(n){grid-column:span 3}.pt-requests tbody td:nth-child(2){grid-column:span 6;grid-row:1}}
+  `);shadow.adoptedStyleSheets=[...shadow.adoptedStyleSheets,extra];
  }else view.update(props);
  updateStatus();
 }
+// The table and header are built by React inside this page's own shadow root.
+function labelRequests(){
+ if(innerWidth>810||!shadow.querySelectorAll)return;
+ for(const table of shadow.querySelectorAll('table.pt-requests')){
+  const headers=Array.from(table.querySelectorAll('thead th'),th=>th.textContent.trim());
+  if(!headers.length)continue;
+  for(const row of table.querySelectorAll('tbody tr')){
+   Array.from(row.cells).forEach((td,i)=>{if(headers[i]&&td.dataset.ptLabel!==headers[i])td.dataset.ptLabel=headers[i]});
+  }
+ }
+}
+if(typeof MutationObserver==='function'&&shadow.nodeType){
+ let queued=false;
+ const queue=()=>{
+  if(queued||innerWidth>810||page!==1)return;
+  queued=true;requestAnimationFrame(()=>{queued=false;labelRequests()});
+ };
+ new MutationObserver(queue).observe(shadow,{childList:true,subtree:true,characterData:true});
+ window.addEventListener('resize',queue);
+}
 function updateStatus(){
+ const rendered=++paint;
+ if(loading){info.textContent='正在整理本机记录…';return}
  let suffix='';if(data.miss)suffix+='  ·  缺失 '+data.miss+' 项';
  if(data.unknownThread)suffix+='  ·  当前对话未能唯一匹配';
  if(data.unpriced)suffix+='  ·  '+data.unpriced+' 种模型未计价';
+ if(data.devices)suffix+='  ·  另含 '+data.devices+' 台设备';
+ if(data.peerSkipped)suffix+='  ·  跳过 '+data.peerSkipped+' 份不可读快照';
+ if(prefs.diagnostics)suffix+='  ·  '+data.rows.length+' 条请求  ·  '+data.errors.length+' 条异常  ·  '+(data.estimated||0)+' 条估算  ·  '+(data.empty||0)+' 个空会话';
  if(page===1||page===2)suffix+=drilled?'  ·  沿用概览筛选':'  ·  最近 '+prefs.days+' 天';
  info.textContent='本机  ·  '+(data.sessions||0)+' 个会话  ·  '+new Date(data.asOf).toLocaleTimeString('zh-CN',{hour12:false})+suffix+'  ·  费用为 API 参考估算';
+ if(prefs.enabled===false)info.textContent='自动增强已暂停  ·  可从设置恢复或手动查看数据';
+ else if(!accepted&&page===5)info.textContent='打开概览或事件页即可读取本机记录';
  requestAnimationFrame(()=>requestAnimationFrame(()=>{
+  if(rendered!==paint||loading)return;
   send('drawn',{page,rows:data.rows.length});
   warmRequests(data);
  }));
 }
 function action(kind,value){
- if(kind==='close')return send('close');
+ if(kind==='close')return requestClose();
+ if(kind==='refresh'&&page===3)return window.dispatchEvent(new Event('pt-quota-refresh'));
  if(kind==='refresh')return load(true);
- if(kind==='pull'){tip('按 OpenAI 公开标准 API 价格估算，美元 / 百万 Token。超过 272,000 个输入 Token 时应用适用的长上下文费率。未标价的模型跳过，不代表实际订阅或账单。点击收起。');return Promise.resolve()}
+ if(kind==='pull'){tip('按随包价格表估算，美元 / 百万 Token。适用的长上下文费率会单独计算。外部快照可选 AGY 价格口径，未标价的模型跳过。此处为参考值，点击收起。');return Promise.resolve()}
  if(kind==='check')return Promise.resolve({error:'离线适配版不自动下载或安装更新。'});
  if(kind==='days'||kind==='interval')return;
+ if(kind==='resetHistory'){
+  preset='weeklyQuota';globalThis.localRange=preset;drilled=false;filter=null;notice.hidden=true;
+  clearTimeout(periodTimer);clearData(true);
+  if(page===0||latest)load(true,true);
+  return
+ }
  if(kind==='range'){
   if(value===preset)return;
-  preset=String(value);globalThis.localRange=preset;drilled=false;filter=null;notice.hidden=true;
+  const suite=globalThis.__ptSuite,patch={preset:value};
+  // Match the date picker’s initial local yesterday/today pair. Other periods
+  // retain the last custom choice without storing any calculated reset time.
+  if(value==='custom'&&!suite.history().start){
+   const day=d=>[d.getFullYear(),String(d.getMonth()+1).padStart(2,'0'),String(d.getDate()).padStart(2,'0')].join('-');
+   const today=new Date(),yesterday=new Date(today);yesterday.setDate(today.getDate()-1);
+   patch.start=day(yesterday);patch.end=day(today);
+  }
+  const next=suite.remember(patch);
+  if(next.preset!==value)return;
+  preset=next.preset;globalThis.localRange=preset;drilled=false;filter=null;notice.hidden=true;
   host.toggleAttribute('data-await-cycle',isPeriod()&&!periodReady());
-  clearTimeout(periodTimer);load();return
+  clearTimeout(periodTimer);clearData();load();draw();return
  }
- if(kind==='drill'){drilled=true;filter={...value,seq:Date.now()};page=value.tab==='errors'?2:1;draw();return}
+ if(kind==='drill'){
+  drilled=true;filter={...value,seq:Date.now()};page=value.tab==='errors'?2:1;
+  showPage(data.preset===preset&&!data.eventPage&&(!isPeriod()||periodReady()));return
+ }
  if(kind==='page'){
-  const next=Number(value);if(![0,1,2,4,5].includes(next))return;
+  const next=Number(value);if(![0,1,2,3,4,5].includes(next))return;
   if(next===page&&!drilled)return;
   page=next;drilled=false;filter=null;notice.hidden=true;
+  if(page===3||page===5&&prefs.enabled===false){draw();return}
+  if(page===4&&!accepted&&!latest){load();draw();return}
   const reusable=Date.now()<freshUntil&&(
    page===0&&preset===data.preset&&!data.eventPage&&(!isPeriod()||periodReady())||
    page===0&&preset==='today'&&data.rangeId===1||
    (page===1||page===2)&&(data.eventPage&&prefs.days===data.days||prefs.days===1&&data.rangeId===1)
   );
-  if(page<3&&!reusable){data=empty();freshUntil=0}
-  draw();if(page<3&&!reusable)load();return
+  showPage(page>=3||reusable);return
  }
 }
 async function read(msg){
+ if(msg.type==='suite'||msg.type==='suiteExit')return;
  if(msg.type==='init'){
-  prefs=msg.prefs;theme=msg.light?'light':'dark';preset=prefs.defaultPage||'today';globalThis.localRange=preset;save();appearance();schedule();
-  data=empty();draw();load();return
+  const history=globalThis.__ptRules.history(msg.history);
+  const explicit=msg.prefs?.maskExplicit===true;
+  const haloExplicit=msg.prefs?.composerQuotaHaloExplicit===true;
+  prefs={haloWindow:'auto',haloTone:'semantic',...msg.prefs,...globalThis.__ptRules.sidebarFlags(msg.prefs),defaultPage:'weeklyQuota',mask:explicit&&msg.prefs?.mask===true,maskExplicit:explicit,
+   composerQuotaHalo:!haloExplicit||msg.prefs?.composerQuotaHalo!==false,composerQuotaHaloExplicit:haloExplicit};
+  theme=msg.light?'light':'dark';preset=history.preset;globalThis.localRange=preset;save();appearance();schedule();
+  globalThis.__ptSuite.init({host,shadow,prefs,history,historyNotice,tip,action,theme,chatgptColors:msg.chatgptColors,data:()=>data,save:next=>{localStorage.setItem('ptPreferences',JSON.stringify(next));document.dispatchEvent(new CustomEvent('pt-preferences',{detail:{committed:true}}));},refresh:()=>load(true,true),redraw:()=>draw(),pending:()=>loading,quick:msg.quick,systemLanguage:msg.systemLanguage});
+  if(msg.historyError)historyNotice(true);
+  if(globalThis.__ptSuite?.toolOnly?.()){clearInterval(timer);host.hidden=true;document.querySelector('footer').hidden=true;info.textContent='';return}
+  clearData(true);
+  // An explicit tool request is handled above. A paused normal or Quick
+  // launch opens Settings without reading usage or resetting prior filters.
+  if(prefs.enabled===false)page=5;
+  else load();
+  draw();return
  }
- if(msg.type==='theme'){theme=msg.light?'light':'dark';appearance();return}
- if(msg.type==='progress'){info.textContent='正在读取本机记录   '+msg.progress+' / '+msg.of;return}
- loading=false;
- if(delayed){delayed=false;load();return}
+ if(msg.type==='theme'){theme=msg.light?'light':'dark';appearance();globalThis.__ptSuite.theme(theme,msg.chatgptColors);return}
+ if(msg.type==='progress'){if(flight&&flight===latest)info.textContent='正在读取本机记录   '+msg.progress+' / '+msg.of;return}
+ if(!flight||!['data','error'].includes(msg.type))return;
+ const request=flight;
  if(msg.type==='data'){
-  const old=data;
+  if(Number.isSafeInteger(msg.version)&&msg.version<=lastVersion)return;
+  if(msg.preset!==request.query.preset||msg.eventPage!==request.query.eventPage||msg.days!==request.query.days)return;
+  if(Number.isSafeInteger(msg.version))lastVersion=msg.version;
+ }
+ flight=null;
+ if(request!==latest){dispatch();return}
+ if(!matches(request)){load(true,true);return}
+ if(msg.type==='data'){
+  const old=accepted;
   let same=false;
   if(msg.segment){
    const {start,offset,length}=msg.segment;
@@ -202,19 +356,26 @@ async function read(msg){
    same=!msg.rows.length&&msg.reused===old.rows.length&&old.preset===msg.preset&&old.current===msg.current&&old.rangeId===msg.rangeId&&old.eventPage===msg.eventPage&&old.from===msg.from&&old.days===msg.days&&JSON.stringify(old.errors)===JSON.stringify(msg.errors);
    msg.rows=same?old.rows:msg.rows.concat(old.rows.slice(-msg.reused));
   }
-  data=msg;freshUntil=Date.now()+12000;notice.hidden=true;
-  if(isPeriod()&&!periodReady()){data=empty();draw();info.textContent='等待新的周期记录';return}
-  if(same){
+  if(!same&&msg.rows.length>=1500){
+   request.preparing=msg;
+   try{await prepare(msg,page,preset,request)}catch{/* Rendering still has the synchronous path. */}
+   finally{request.preparing=null}
+  }
+  if(request!==latest)return;
+  if(!matches(request)){load(true,true);return}
+  const alreadyShown=same&&data===old;
+  loading=false;latest=null;accepted=data=msg;freshUntil=Date.now()+12000;
+  if(notice.textContent!==historyFailure)notice.hidden=true;
+  if(isPeriod()&&!periodReady()){clearData(true);draw();info.textContent='等待新的周期记录';return}
+  if(alreadyShown){
    const saved=projected.get(old);
    if(saved)projected.set(msg,saved);
-   updateStatus();return
+   if(globalThis.__ptSuite.isQuick())draw();else updateStatus();
+   return
   }
-  const displayedPage=page,selectedRange=preset;
-  try{await prepare(msg,displayedPage,selectedRange)}catch{/* Rendering still has the synchronous path. */}
-  if(data!==msg||page!==displayedPage||preset!==selectedRange)return;
   draw();
  }
- if(msg.type==='error'){data=empty();freshUntil=0;draw();info.textContent=msg.reason;tip(msg.reason)}
+ if(msg.type==='error'){loading=false;latest=null;clearData(true);draw();info.textContent=msg.reason;if(notice.hidden||notice.textContent!==historyFailure)tip(msg.reason)}
 }
 shadow.addEventListener('click',e=>{
  const el=e.composedPath().find(n=>n instanceof HTMLAnchorElement);

@@ -11,7 +11,7 @@ delete process.env.CODEX_THREAD_ID;
 const moduleFor=n=>import(pathToFileURL(join(process.argv[2],n+'.mjs')));
 const {fastSet,adopt,freeze}=await moduleFor('fast-index');
 const {packageData,diffRows}=await moduleFor('community-data');
-const {loadSet}=await moduleFor('board');
+const {loadSet,period}=await moduleFor('board');
 const {snapshot}=await moduleFor('meter');
 const db=new DatabaseSync(join(dir,'state_5.sqlite'));
 db.exec('create table threads(id text,title text,name text,cwd text,rollout_path text,source text,model text,tokens_used integer,archived integer,creator_account_id text,creator_user_id text,created_at_ms integer,updated_at_ms integer)');
@@ -105,8 +105,35 @@ for(const currentRange of [demoRows(504,120),demoRows(490,-40),demoRows(501,-120
 const remasked=fullRange.map(r=>r.map((v,j)=>j===2?'masked-again':v));
 assert.deepEqual(diffRows(remasked,{version:6,rows:fullRange},6,7).rows,remasked);
 console.log('Overlapping time spans and changed masks verified.');
+// Use local calendar construction rather than assuming UTC or fixed day lengths.
+const dayOpt={range:10,start:'2024-02-29',end:'2024-02-29'};
+const lo=+new Date(2024,1,29),hi=+new Date(2024,2,1);
+assert.deepEqual(period(10,now,dayOpt),{from:lo,to:hi-1});
+for(const [month,day] of [[2,10],[10,3]]){
+ const date='2024-'+String(month+1).padStart(2,'0')+'-'+String(day).padStart(2,'0');
+ assert.deepEqual(period(10,now,{start:date,end:date}),{from:+new Date(2024,month,day),to:+new Date(2024,month,day+1)-1});
+}
+for(const invalid of [{},{start:dayOpt.start},{end:dayOpt.end},{...dayOpt,start:0},{...dayOpt,end:null},
+ {...dayOpt,start:'2024-2-29'},{...dayOpt,start:'2023-02-29'},{...dayOpt,end:'2024-02-30'},
+ {...dayOpt,start:'2024-03-01'},{...dayOpt,end:'2024-02-29T00:00:00'},{...dayOpt,start:'0000-01-01'}]){
+ assert.throws(()=>loadSet({...invalid,range:10},now),/INVALID_DATE/);
+}
+const synthetic=join(root,'rollout-2000-01-01T00-00-00-009.jsonl');
+db.prepare('insert into threads values(?,?,?,?,?,?,?,?,?,?,?,?,?)').run('local-day','Synthetic day',null,'UNIT',synthetic,'vscode',model,3800,0,'test-scope','test-user',lo-1,hi);
+fs.writeFileSync(synthetic,[lo-1,lo,hi-1,hi].map((t,i)=>usage('local-day',i,t)).join('\n')+'\n');
+const oneDay=loadSet(dayOpt,now);
+assert.deepEqual(oneDay.items.map(r=>r.at),[hi-1,lo]);
+const twoDays=loadSet({...dayOpt,end:'2024-03-01'},now+1);
+assert.deepEqual(twoDays.items.map(r=>r.at),[hi,hi-1,lo]);
+assert.deepEqual(loadSet(dayOpt,now+2).items.map(r=>r.at),[hi-1,lo]);
+db.prepare('delete from threads where id=?').run('local-day');
+console.log('Custom local dates, invalid calendar inputs and different end boundaries passed.');
 db.exec("update threads set creator_user_id='different' where id='agent-fixture'");
 await assert.rejects(()=>fastSet({range:5},now),/MULTI_SCOPE/);
 await assert.rejects(()=>fastSet({range:9},now),/MULTI_SCOPE/);
+assert.equal(freeze(),'','unresolved identity must drop the old in-memory index');
+db.exec("update threads set creator_user_id='replacement'");
+assert.equal(adopt(cache),false,'same files, different creator');
+assert.equal((await fastSet({range:5},now)).hits,0,'do not reuse old profile data');
 db.close();
 console.log('Index accuracy, live writes, partial lines, child stats, identity isolation and redaction passed.');

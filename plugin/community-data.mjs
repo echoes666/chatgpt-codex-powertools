@@ -5,6 +5,9 @@ import {catalog} from './meter.mjs';
 import {createInterface} from 'node:readline';
 import {createHash} from 'node:crypto';
 import {pathToFileURL} from 'node:url';
+import {mergeDevices} from './devices.mjs';
+import {displayProject} from './project-labels.mjs';
+import {freemem} from 'node:os';
 const anon=id=>'chat-'+createHash('sha256').update(id||'').digest('hex').slice(0,12);
 const pick=(o,k,def)=>typeof o[k]==='boolean'?o[k]:def;
 function span(preset,days){
@@ -21,7 +24,7 @@ export function packageData(o={},progress=()=>{},fromIndex=null){
  const now=Date.now();let selected='';
  if(/^[a-f0-9]{64}$/.test(o.key||''))try{selected=catalog('view:'+o.key,now).files[0].id}catch{}
  let target=o.eventPage?span('today',o.days):o.preset==='current'&&selected?0:span(o.preset,1);
- const set=fromIndex||loadSet({range:target,key:o.key,refresh:o.refresh===true},now,progress);
+ const set=fromIndex||loadSet({range:target,key:o.key,refresh:o.refresh===true,mask:o.mask!==false},now,progress);
  const rows=[],errors=[],catalogue=new Set(),errorsSeen=new Set();
  let skip=0,estimated=0,sessionCount=0;
  const touched=new Set(),unpriced=new Set();
@@ -31,7 +34,7 @@ export function packageData(o={},progress=()=>{},fromIndex=null){
  const priority=!!o.eventPage,active=(!priority&&o.preset==='current')||o.active;
  const aliases=new Map();
  for(const [index,origin] of set.origins){
-  let label=pick(o,'mask',true)?origin.project:origin.folder||origin.project;
+  const label=displayProject(origin,o.mask);
   aliases.set(index,{id:anon(origin.thread),label,current:origin.thread===selected});
  }
  for(const r of set.items){
@@ -57,7 +60,7 @@ export function packageData(o={},progress=()=>{},fromIndex=null){
  return {type:'data',rows,errors,catalog:catalogRows,prices:{},days:windowDays,miss:set.broken+set.missing+skip,empty:set.empty,
   rangeId:set.range,eventPage:!!o.eventPage,
   cycle:set.range===9?{start:set.from,resetAt:set.resetAt}:undefined,
-  current:selected?anon(selected):null,estimated,sessions:touched.size,unpriced:unpriced.size,from:set.from,asOf:set.now||now,preset:o.preset||'today',
+  current:selected?anon(selected):null,estimated,sessions:touched.size,unpriced:unpriced.size,from:priority?Math.max(set.from,+limit):set.from,asOf:Math.min(set.now||now,set.to??Infinity),preset:o.preset||'today',
   onCurrent:!!active,unknownThread:!!active&&!selected};
 }
 // Only reuse the part that is bit-for-bit equal and was acknowledged by this view.
@@ -100,18 +103,32 @@ if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href){
   try{
    if(line.length>2500)throw Error('too long');
    const args=JSON.parse(line.replace(/^\uFEFF/,''));
+   args.mask=args.mask!==false;
    const range=args.eventPage?span('today',args.days):args.preset==='current'?0:span(args.preset,1);
+   if(args.warmOnly===true){
+    // Warm only the numeric index. No view payload, titles, network share or
+    // provider is read. A real query will revalidate scope and every file.
+    try{
+     if(range!==0&&range!==5&&freemem()>=1536*1024*1024){
+      const set=await fastSet({range});
+      const z=freeze();if(z)process.stdout.write('@memory:'+z+'\n');
+      lastSnapshot=Date.now();lastSize=set.items.length;
+     }
+    }catch{}finally{process.stdout.write('@warm\n')}
+    continue;
+   }
    let data;
    try{
-    data=await fastSet({range,key:args.key},Date.now(),progress=>{if(args.progress)process.stdout.write(JSON.stringify({type:'progress',...progress})+'\n')});
+    data=await fastSet({range,key:args.key,mask:args.mask},Date.now(),progress=>{if(args.progress)process.stdout.write(JSON.stringify({type:'progress',...progress})+'\n')});
    }catch(err){
     if(range!==0||err.message!=='NO_THREAD')throw err;
     data={items:[],origins:new Map(),missing:0,broken:0,empty:0,from:0};
    }
-   const reply=packageData(args,()=>{},data);
+   if(base&&(base.scope!==data.scope||base.mask!==args.mask))base=null;
+   const reply=mergeDevices(packageData(args,()=>{},data),process.env.PT_LOCAL_DATA,args);
    if(args.incremental){
     const patch=diffRows(reply.rows,base,args.baseVersion,++seq);
-    base=reply.rows.length<=100000?{version:seq,rows:reply.rows}:null;
+    base=reply.rows.length<=100000?{version:seq,rows:reply.rows,scope:data.scope,mask:args.mask}:null;
     Object.assign(reply,patch);
    }
    process.stdout.write(JSON.stringify(reply)+'\n');
