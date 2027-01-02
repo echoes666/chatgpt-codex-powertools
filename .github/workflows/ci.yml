@@ -1,0 +1,49 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - run: pwsh ./build.ps1
+      - run: pwsh ./test.ps1
+      - run: pwsh ./install.ps1 -StageOnly
+      - name: Stage with Windows PowerShell 5.1
+        run: powershell.exe -NoProfile -File ./install.ps1 -StageOnly
+      - name: Prepare a local installer fixture
+        shell: pwsh
+        run: |
+          $fixture = New-Item -ItemType Directory -Path fixture
+          Copy-Item build/plugin, build/files.json, install.ps1, marketplace.json -Destination $fixture -Recurse -Force
+          [IO.Compression.ZipFile]::CreateFromDirectory($fixture.FullName, "$PWD/fixture.zip")
+          "$( (Get-FileHash fixture.zip).Hash )  fixture.zip" | Set-Content SHA256SUMS.txt -Encoding ascii
+      - name: Parse and rehearse the bootstrap with Windows PowerShell 5.1
+        shell: powershell
+        run: |
+          if ($PSVersionTable.PSVersion.Major -ne 5) { throw 'Expected Windows PowerShell' }
+          [void][scriptblock]::Create((Get-Content ./scripts/quick-install.ps1 -Raw))
+          ./scripts/quick-install.ps1 -LocalZip fixture.zip -LocalChecksums SHA256SUMS.txt -StageOnly
+      - name: Rehearse and reject a bad checksum with PowerShell 7
+        shell: pwsh
+        run: |
+          ./scripts/quick-install.ps1 -LocalZip fixture.zip -LocalChecksums SHA256SUMS.txt -StageOnly
+          ('0' * 64 + '  fixture.zip') | Set-Content SHA256SUMS.txt -Encoding ascii
+          try {
+            ./scripts/quick-install.ps1 -LocalZip fixture.zip -LocalChecksums SHA256SUMS.txt -StageOnly
+            throw 'Accepted a bad checksum'
+          } catch {
+            if ($_.Exception.Message -ne 'Release SHA-256 verification failed.') { throw }
+          }

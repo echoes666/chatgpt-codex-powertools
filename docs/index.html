@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ChatGPT Codex PowerTools for Windows</title>
+<meta name="description" content="A local-first Windows plugin for Codex Desktop. See token usage, prompt cache hits and output speed beside the composer, search sessions and preview files.">
+<link rel="canonical" href="https://echoes666.github.io/chatgpt-codex-powertools/">
+<link rel="alternate" type="text/plain" href="llms.txt" title="Installation reference">
+<meta property="og:type" content="website">
+<meta property="og:title" content="ChatGPT Codex PowerTools for Windows">
+<meta property="og:description" content="Live usage in the composer, quota history, sidebar activity and local search for Codex Desktop.">
+<meta property="og:url" content="https://echoes666.github.io/chatgpt-codex-powertools/">
+<meta name="referrer" content="no-referrer">
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "SoftwareApplication",
+  "name": "ChatGPT Codex PowerTools",
+  "url": "https://echoes666.github.io/chatgpt-codex-powertools/",
+  "description": "Local usage meter, session search and file preview inside Codex Desktop on Windows.",
+  "operatingSystem": "Windows x64",
+  "applicationCategory": "DeveloperApplication",
+  "softwareRequirements": "Microsoft Store Codex Desktop and CLI, Node.js 24+, .NET Framework 4.8, WebView2 Runtime, Windows PowerShell 5.1 or PowerShell 7+",
+  "license": "https://github.com/echoes666/chatgpt-codex-powertools/blob/main/LICENSE",
+  "downloadUrl": "https://github.com/echoes666/chatgpt-codex-powertools/releases",
+  "offers": {"@type":"Offer","price":"0","priceCurrency":"USD"}
+}
+</script>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#f7f9f6;color:#172e2b;font:1rem/1.62 system-ui,sans-serif}
+main,nav,footer{max-width:62rem;margin:auto;padding:1.4rem clamp(1rem,5vw,3rem)}
+nav,footer,.bar{display:flex;align-items:center;gap:1.25rem;flex-wrap:wrap}
+nav strong,.bar strong{margin-right:auto}
+nav,footer,section{border-bottom:1px solid #c8d8cf}
+section{padding:2.6rem 0}
+h1,h2{line-height:1.08;letter-spacing:-.04em;margin:0 0 1.15rem}
+h1{font-size:clamp(2.6rem,7vw,4.8rem);max-width:15ch}
+h2{font-size:clamp(1.65rem,4vw,2.2rem)}
+p{max-width:70ch}
+a{color:#006553;text-underline-offset:4px}
+a:hover{color:#163c34}
+.label{font:700 .86rem monospace;color:#006553;letter-spacing:.09em}
+.lead{font-size:1.2rem;max-width:55ch}
+.cta,button{display:inline-block;background:#075f51;color:white;border:0;border-radius:.4rem;padding:.6rem 1rem;text-decoration:none;cursor:pointer;font-weight:600}
+.cta:hover,button:hover{background:#13453d;color:white}
+.cta{margin-right:1rem}
+table{border-collapse:collapse;width:100%;font-size:clamp(.84rem,2.4vw,1rem);overflow-wrap:anywhere}
+th,td{text-align:left;vertical-align:top;padding:.8rem .55rem;border-bottom:1px solid #dbe4e0}
+thead{background:#e2efe8}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;padding:1.25rem;background:#112d2b;color:#e0fff0;border-radius:.6rem;font-size:.92rem;line-height:1.65;user-select:all}
+code{overflow-wrap:anywhere}
+summary{cursor:pointer;font-weight:bold;color:#006553}
+footer{padding-bottom:3rem}
+</style>
+</head>
+<body>
+<nav aria-label="Project"><strong>PowerTools / Windows</strong><a href="https://github.com/echoes666/chatgpt-codex-powertools">GitHub</a><a href="https://github.com/echoes666/chatgpt-codex-powertools/releases">Releases</a><a href="llms.txt">llms.txt</a></nav>
+<main>
+<section>
+<p class="label">WINDOWS x64 · MIT · LOCAL-FIRST</p>
+<h1>ChatGPT Codex PowerTools</h1>
+<p class="lead">See token counts, prompt cache hit rate and output speed beside the Codex composer. Follow active sessions in the sidebar and check when your weekly quota resets.</p>
+<a class="cta" href="#install">Install on Windows</a><a href="https://github.com/echoes666/chatgpt-codex-powertools#主要功能" lang="zh">中文说明</a>
+</section>
+<section>
+<h2>Inside the desktop app</h2>
+<table>
+<thead><tr><th scope="col">Feature</th><th scope="col">PowerTools</th><th scope="col">Tray-only tracker</th></tr></thead>
+<tbody>
+<tr><th scope="row">Usage</th><td>Token / Cache / tok/s at the composer</td><td>Tray or separate window</td></tr>
+<tr><th scope="row">Activity</th><td>WebGL sidebar beam, SVG fallback</td><td>Outside the sidebar</td></tr>
+<tr><th scope="row">History</th><td>Full-text search and local file preview</td><td>Varies by app</td></tr>
+<tr><th scope="row">Offline EN ↔ ZH</th><td>Optional language packs in source build</td><td>Varies by app</td></tr>
+<tr><th scope="row">Privacy</th><td>No telemetry or app.asar patching</td><td>Check app policy</td></tr>
+</tbody>
+</table>
+</section>
+<section id="install">
+<h2>Install a prebuilt release</h2>
+<p>Requires the Microsoft Store Codex desktop app and CLI, Windows x64, Node.js 24+, .NET Framework 4.8 and WebView2 Runtime. Windows PowerShell 5.1 is sufficient. No compiler is needed.</p>
+<p>Download the script from main and review it before running it. The script checks the release ZIP against SHA256SUMS.txt before extraction. The staging command checks the package without registering the plugin.</p>
+<div class="bar"><strong>PowerShell · download and stage</strong><button type="button" hidden>Copy commands</button></div>
+<pre><code>$installer = Join-Path $env:TEMP 'chatgpt-codex-powertools-quick-install.ps1'
+Invoke-WebRequest -UseBasicParsing -Uri 'https://raw.githubusercontent.com/echoes666/chatgpt-codex-powertools/main/scripts/quick-install.ps1' -OutFile $installer -ErrorAction Stop
+powershell -NoProfile -ExecutionPolicy Bypass -File $installer -StageOnly</code></pre>
+<p>After <code>Staging verified.</code> run the following in the same shell to install.</p>
+<pre><code>powershell -NoProfile -ExecutionPolicy Bypass -File $installer</code></pre>
+<details><summary>Alternative · GitHub CLI download and SHA-256 verification</summary>
+<p>This uses one release download. The final command after staging registers the plugin.</p>
+<pre><code>$dir = Join-Path $env:TEMP ('powertools-release-' + [guid]::NewGuid().ToString('N'))
+gh release download --repo echoes666/chatgpt-codex-powertools --pattern 'chatgpt-codex-powertools-*-win-x64.zip' --pattern 'SHA256SUMS.txt' --dir $dir
+if ($LASTEXITCODE) { throw 'Download failed' }
+$zips = @(Get-ChildItem -LiteralPath $dir -Filter '*.zip' -File)
+if ($zips.Count -ne 1) { throw 'Expected one ZIP' }
+$zip = $zips[0]
+$sum = @(Get-Content -LiteralPath "$dir/SHA256SUMS.txt" -ErrorAction Stop)
+$hash = (Get-FileHash -LiteralPath $zip.FullName -Algorithm SHA256 -ErrorAction Stop).Hash
+if ($sum.Count -ne 1 -or $sum[0] -cne ($hash.ToLowerInvariant() + '  ' + $zip.Name)) { throw 'Checksum mismatch' }
+Expand-Archive -LiteralPath $zip.FullName -DestinationPath "$dir/package" -ErrorAction Stop
+Push-Location -LiteralPath "$dir/package" -ErrorAction Stop
+try {
+    ./install.ps1 -BuildDirectory . -StageOnly
+    ./install.ps1 -BuildDirectory .
+} finally { Pop-Location }</code></pre></details>
+<p>Expected ID: <code>codex-token-meter@codex-meter-local</code>. See <a href="https://github.com/echoes666/chatgpt-codex-powertools#for-ai-agents">verification and removal</a> or <a href="https://github.com/echoes666/chatgpt-codex-powertools#build-from-source">build from source</a> if no packaged release is available.</p>
+</section>
+<section>
+<h2>What stays local</h2>
+<p>Usage indexing and file previews run on your machine. Search can read conversation text locally. Optional sync, custom services and exports have separate data flows. This page uses no analytics or remote assets.</p>
+<p>The ZIP and checksum share a publisher. For a separate provenance check, see the <a href="https://github.com/echoes666/chatgpt-codex-powertools/blob/main/SECURITY.md">security policy</a>. <a href="https://github.com/echoes666/chatgpt-codex-powertools/blob/main/PRIVACY.md">Privacy details</a></p>
+</section>
+</main>
+<footer>Independent community plugin, unaffiliated with OpenAI. <a href="https://github.com/echoes666/chatgpt-codex-powertools/blob/main/LICENSE">MIT license</a></footer>
+<script>
+const copy = document.querySelector('button');
+if (navigator.clipboard) {
+  copy.hidden = false;
+  copy.addEventListener('click', async () => {
+    try {
+      await navigator.clipboard.writeText(document.querySelector('pre code').textContent);
+      copy.textContent = 'Copied';
+    } catch {
+      copy.textContent = 'Select and copy the text below';
+    }
+  });
+}
+</script>
+</body>
+</html>

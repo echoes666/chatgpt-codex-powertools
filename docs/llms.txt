@@ -1,0 +1,110 @@
+# ChatGPT Codex PowerTools for Windows
+
+> Independent MIT-licensed plugin for the Microsoft Store Codex desktop app. Plugin ID: codex-token-meter@codex-meter-local.
+
+## Runtime and features
+
+Windows x64, Windows PowerShell 5.1 or PowerShell 7+, Node.js 24+ on PATH, .NET Framework 4.8, WebView2 Runtime and the Codex CLI. Uses the existing ChatGPT sign-in.
+
+The live Token / Cache / tok/s strip follows the composer. A WebGL beam with SVG fallback marks working sessions in the sidebar. A tray-only UI displays information outside these controls. PowerTools also provides quota history, full-text search and local document preview. No app.asar changes. Optional CPU-local EN/ZH translation requires a source build with language packs.
+
+## Prebuilt installation
+
+**Option A · Windows PowerShell**
+
+The first two lines save the script for review. The remaining commands stage the release, then install it. The execution policy option applies only to each child process.
+
+```powershell
+$installer = Join-Path $env:TEMP 'chatgpt-codex-powertools-quick-install.ps1'
+Invoke-WebRequest -UseBasicParsing -Uri 'https://raw.githubusercontent.com/echoes666/chatgpt-codex-powertools/main/scripts/quick-install.ps1' -OutFile $installer -ErrorAction Stop
+powershell -NoProfile -ExecutionPolicy Bypass -File $installer -StageOnly
+if ($LASTEXITCODE) { throw 'Staging failed' }
+powershell -NoProfile -ExecutionPolicy Bypass -File $installer
+```
+
+**Option B · GitHub CLI for automation**
+
+This path uses one release download and no script from main. The ZIP contains the installer and its build files at the same level, so both commands use `-BuildDirectory .`. For a dry run, omit the second install command.
+
+```powershell
+$dir = Join-Path $env:TEMP ('powertools-release-' + [guid]::NewGuid().ToString('N'))
+gh release download --repo echoes666/chatgpt-codex-powertools --pattern 'chatgpt-codex-powertools-*-win-x64.zip' --pattern 'SHA256SUMS.txt' --dir $dir
+if ($LASTEXITCODE) { throw 'Download failed' }
+$zips = @(Get-ChildItem -LiteralPath $dir -Filter '*.zip' -File)
+if ($zips.Count -ne 1) { throw 'Expected one ZIP' }
+$zip = $zips[0]
+$sum = @(Get-Content -LiteralPath "$dir/SHA256SUMS.txt" -ErrorAction Stop)
+$hash = (Get-FileHash -LiteralPath $zip.FullName -Algorithm SHA256 -ErrorAction Stop).Hash
+if ($sum.Count -ne 1 -or $sum[0] -cne ($hash.ToLowerInvariant() + '  ' + $zip.Name)) { throw 'Checksum mismatch' }
+Expand-Archive -LiteralPath $zip.FullName -DestinationPath "$dir/package" -ErrorAction Stop
+Push-Location -LiteralPath "$dir/package" -ErrorAction Stop
+try {
+    ./install.ps1 -BuildDirectory . -StageOnly
+    ./install.ps1 -BuildDirectory .
+} finally { Pop-Location }
+```
+
+Option A downloads a mutable bootstrap script from main and runs it from disk. It resolves the latest GitHub release, verifies the exact Windows ZIP against SHA256SUMS.txt, extracts to temporary storage, then invokes install.ps1. Both assets share a publisher. The release workflow creates GitHub build provenance for the ZIP.
+
+From a checkout, staging and installation are separate commands:
+
+```powershell
+./scripts/quick-install.ps1 -StageOnly
+./scripts/quick-install.ps1 -NoAttach
+```
+
+Staging prints `Staging verified. No plugin registration or UI launch.` Installation registers the plugin. The optional -NoAttach skips immediate attachment. The script accepts -Version with a release tag or -LocalZip and -LocalChecksums together for offline input. Existing installation directories are preserved.
+
+## Source fallback
+
+For builds without a packaged release, 64-bit PowerShell 7.2+, Visual Studio C++ Build Tools and the Windows SDK with C++/WinRT are required. Each command depends on successful completion of the preceding step.
+
+```powershell
+git clone https://github.com/echoes666/chatgpt-codex-powertools.git
+cd chatgpt-codex-powertools
+pwsh ./build.ps1
+pwsh ./test.ps1
+pwsh ./install.ps1 -StageOnly
+pwsh ./install.ps1
+```
+
+The optional build flag -WithOfflineLanguage also requires Python 3.11+, CTranslate2 and SentencePiece. The build generates assets/logo.png. The installer resolves node-runtime.txt and generates .mcp.json locally.
+
+## Verification
+
+```powershell
+codex plugin list -m codex-meter-local --json
+```
+
+Expected installed entry: pluginId codex-token-meter@codex-meter-local, installed true, enabled true and the packaged manifest version. Successful installation prints `Registered and verified` followed by the ID and version.
+
+## Uninstall
+
+```powershell
+codex plugin remove codex-token-meter@codex-meter-local --json
+codex plugin list -m codex-meter-local --json
+```
+
+The entry should no longer be installed. Unregistering the marketplace is separate: `codex plugin marketplace remove codex-meter-local`. The installation directory remains.
+
+## Security and privacy
+
+Local indexing reads usage records without telemetry. Session search may read message text locally. Network services, exports and sync are optional. The installer downloads public assets and validates package hashes. The bootstrap itself and the release publisher must be trusted.
+
+## References
+
+- [Project](https://echoes666.github.io/chatgpt-codex-powertools/)
+- [Repository](https://github.com/echoes666/chatgpt-codex-powertools)
+- [Releases](https://github.com/echoes666/chatgpt-codex-powertools/releases)
+- [README.md](https://github.com/echoes666/chatgpt-codex-powertools/blob/main/README.md)
+- [SECURITY.md](https://github.com/echoes666/chatgpt-codex-powertools/blob/main/SECURITY.md)
+- [PRIVACY.md](https://github.com/echoes666/chatgpt-codex-powertools/blob/main/PRIVACY.md)
+- [THIRD-PARTY.md](https://github.com/echoes666/chatgpt-codex-powertools/blob/main/THIRD-PARTY.md)
+- [LICENSE](https://github.com/echoes666/chatgpt-codex-powertools/blob/main/LICENSE)
+- [marketplace.json](https://github.com/echoes666/chatgpt-codex-powertools/blob/main/marketplace.json)
+- [plugin/.codex-plugin/plugin.json](https://github.com/echoes666/chatgpt-codex-powertools/blob/main/plugin/.codex-plugin/plugin.json)
+- [scripts/quick-install.ps1](https://github.com/echoes666/chatgpt-codex-powertools/blob/main/scripts/quick-install.ps1)
+- [build.ps1](https://github.com/echoes666/chatgpt-codex-powertools/blob/main/build.ps1)
+- [test.ps1](https://github.com/echoes666/chatgpt-codex-powertools/blob/main/test.ps1)
+- [install.ps1](https://github.com/echoes666/chatgpt-codex-powertools/blob/main/install.ps1)
+- [.github/workflows/release.yml](https://github.com/echoes666/chatgpt-codex-powertools/blob/main/.github/workflows/release.yml)

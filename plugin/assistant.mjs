@@ -111,7 +111,7 @@ export function sessionProtocol({task,folder},send,finish){
   if(msg.method==='item/completed'&&p.turnId===turnId)message(p.item);
   if(msg.method==='turn/completed')complete(p.turn);
  }
- step(1,'initialize',{clientInfo:{name:'powertools',title:'Powertools',version:'2.1.0'}});
+ step(1,'initialize',{clientInfo:{name:'powertools',title:'Powertools',version:'2.1.1'}});
  return {accept,cancel,stop,status:()=>stage};
 }
 let active=null;

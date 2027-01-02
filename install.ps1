@@ -1,4 +1,4 @@
-#requires -Version 7.2
+#requires -Version 5.1
 [CmdletBinding()]
 param(
  [string]$BuildDirectory=(Join-Path $PSScriptRoot 'build'),
@@ -8,7 +8,7 @@ param(
  [switch]$NoAttach
 )
 $ErrorActionPreference='Stop'
-if(!$IsWindows){throw 'Windows required.'}
+if([Environment]::OSVersion.Platform -ne 'Win32NT'){throw 'Windows required.'}
 $base=(Resolve-Path -LiteralPath $BuildDirectory).Path
 $package=Join-Path $base 'plugin'
 if($StageOnly){
@@ -33,7 +33,7 @@ if(!$StageOnly){
  if([IO.Path]::GetFileName($CodexExecutable) -ne 'codex.exe'){throw 'Expected the Codex CLI executable.'}
 }
 $node=(Get-Command -CommandType Application node.exe|Select-Object -First 1).Source
-if([int](& $node -p 'process.versions.node.split(".")[0]') -lt 24){throw 'Node.js 24 or newer is required.'}
+if([int](& $node -p 'parseInt(process.versions.node,10)') -lt 24){throw 'Node.js 24 or newer is required.'}
 $manifest=Get-Content -LiteralPath "$base\files.json" -Raw -Encoding utf8|ConvertFrom-Json
 $names=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
 foreach($entry in $manifest){
@@ -62,8 +62,8 @@ foreach($entry in $manifest){
 }
 $settings=@{mcpServers=@{'local-meter'=@{command=(Join-Path $target 'MeterHost.exe');args=@();enabled=$true;startup_timeout_sec=5}}}
 [IO.File]::WriteAllText("$target\node-runtime.txt",$node,[Text.UTF8Encoding]::new($false))
-$settings|ConvertTo-Json -Depth 6|Set-Content -LiteralPath "$target\.mcp.json" -Encoding utf8NoBOM
-$verified=Get-Content -Raw -LiteralPath "$target\.mcp.json"|ConvertFrom-Json
+[IO.File]::WriteAllText("$target\.mcp.json",($settings|ConvertTo-Json -Depth 6)+[Environment]::NewLine,[Text.UTF8Encoding]::new($false))
+$verified=Get-Content -Raw -Encoding UTF8 -LiteralPath "$target\.mcp.json"|ConvertFrom-Json
 if($verified.mcpServers.'local-meter'.command -ne "$target\MeterHost.exe"){throw 'Invalid broker path.'}
 if(Test-Path -LiteralPath "$base\language-files.json"){
  $records=Get-Content -LiteralPath "$base\language-files.json" -Raw |ConvertFrom-Json

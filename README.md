@@ -2,9 +2,9 @@
   <h1>ChatGPT Codex PowerTools for Windows</h1>
   <p><strong>Windows 版 Codex 桌面端本地增强插件 · Local Enhancement Plugin for ChatGPT &amp; Codex Desktop</strong></p>
   <p>Real-time Token Usage · Prompt Cache Hit Rate · Output Speed (tok/s) · Weekly Quota Ring · Session Beam &amp; Sidebar Monitor · Full-Text Search · File Preview · Offline Translation · Multi-Device Sync</p>
-  <p>v2.1.0 | MIT License | Windows x64 | Source Distribution | Local-First</p>
+  <p>v2.1.1 | MIT License | Windows x64 | Release &amp; Source | Local-First</p>
   <p>
-    <a href="#quick-install-for-ai-agents--ai-智能体一键安装">AI Agent 安装</a> ·
+    <a href="#for-ai-agents">AI Agent 安装</a> ·
     <a href="#english-overview">English Overview</a> ·
     <a href="#主要功能">主要功能</a> ·
     <a href="#安装与验证">安装与验证</a> ·
@@ -15,6 +15,14 @@
     <a href="THIRD-PARTY.md">THIRD-PARTY</a>
   </p>
 </div>
+
+[![CI](https://github.com/echoes666/chatgpt-codex-powertools/actions/workflows/ci.yml/badge.svg)](https://github.com/echoes666/chatgpt-codex-powertools/actions/workflows/ci.yml)
+[![HOL Plugin Scanner](https://github.com/echoes666/chatgpt-codex-powertools/actions/workflows/hol-plugin-scanner.yml/badge.svg)](https://github.com/echoes666/chatgpt-codex-powertools/actions/workflows/hol-plugin-scanner.yml)
+[![Latest Release](https://img.shields.io/github/v/release/echoes666/chatgpt-codex-powertools?label=Latest%20Release)](https://github.com/echoes666/chatgpt-codex-powertools/releases/latest)
+[![License MIT](https://img.shields.io/badge/license-MIT-157A67)](LICENSE)
+[![Windows x64](https://img.shields.io/badge/Windows-x64-1769aa)](#build-from-source)
+
+[GitHub Pages](https://echoes666.github.io/chatgpt-codex-powertools/) · [Security](https://github.com/echoes666/chatgpt-codex-powertools/blob/main/SECURITY.md) · [Privacy](PRIVACY.md) · [llms.txt](https://github.com/echoes666/chatgpt-codex-powertools/blob/main/llms.txt)
 
 PowerTools 是适用于 **Windows 版 Codex 桌面端**（ChatGPT Desktop / Codex App）的独立开源社区增强插件，沿用客户端现有的 ChatGPT 登录。在输入栏实时查看当前会话的 Token 用量、缓存命中率与输出速度，在侧栏查看周额度周期、用量热力图、会话运行状态与全文检索。本项目与 OpenAI 无隶属关系。
 
@@ -27,6 +35,94 @@ PowerTools 是适用于 **Windows 版 Codex 桌面端**（ChatGPT Desktop / Code
 | 本次周周期用了多少 | 打开侧栏「Powertools → 概览」。首次从最近的周额度重置时刻开始统计，之后恢复上次筛选。 |
 | 哪些会话仍在工作或等待确认 | 查看原生侧栏的会话流光，或右键「Powertools」打开会话监控。 |
 | 之前在哪轮对话中提到过某个词 | 在插件面板内按 `Ctrl+F` 或 `Ctrl+K` 搜索提问、公开阶段和回复。 |
+
+---
+
+## Comparison Matrix
+
+| Feature | PowerTools inside Codex | Standalone tray-only tracker |
+| --- | --- | --- |
+| Live Token / Cache / tok/s | Beside the composer | Separate tray or window |
+| WebGL session beam | On visible sidebar rows, with SVG fallback | Outside the sidebar |
+| Full-text search and local file preview | Integrated reader and preview panel | Depends on the app |
+| Offline EN ↔ ZH | Optional source build with language packs | Depends on the app |
+| No `app.asar` patching | Yes, uses Windows accessibility and overlays | Possible without patching |
+| Zero telemetry | Yes, optional network features are user-initiated | Check the provider’s policy |
+| SHA-256-verified Windows installer | Yes, for packaged releases | Depends on distribution |
+
+The comparison describes where the UI runs. External tools vary in features and privacy practices.
+
+## Quick Install (Prebuilt Release — Recommended)
+
+Windows x64 · Microsoft Store Codex desktop app and CLI · Node.js 24+ on PATH · .NET Framework 4.8 · WebView2 Runtime. Windows PowerShell 5.1 works without Visual Studio Build Tools or PowerShell 7.
+
+Option A uses the [bootstrap script](https://github.com/echoes666/chatgpt-codex-powertools/blob/main/scripts/quick-install.ps1) from the current main branch. It downloads the latest [release](https://github.com/echoes666/chatgpt-codex-powertools/releases/latest), checks the ZIP against its SHA256SUMS.txt before extraction, then runs the bundled installer. The checksum detects corruption. Both files come from the same publisher. For independent build provenance verification use `gh attestation verify <zip> --repo echoes666/chatgpt-codex-powertools` with the downloaded archive.
+
+预编译包可在 Windows 自带的 PowerShell 5.1 中安装。若尚无包含 ZIP 和校验文件的发布版，或需要中英离线翻译，请用下方[源码构建](#build-from-source)。已有安装目录不会被覆盖。
+
+### Option A · Windows PowerShell
+
+The first two lines save the script for review. The remaining commands stage the release, then install it. The execution policy option applies only to each child process.
+
+```powershell
+$installer = Join-Path $env:TEMP 'chatgpt-codex-powertools-quick-install.ps1'
+Invoke-WebRequest -UseBasicParsing -Uri 'https://raw.githubusercontent.com/echoes666/chatgpt-codex-powertools/main/scripts/quick-install.ps1' -OutFile $installer -ErrorAction Stop
+powershell -NoProfile -ExecutionPolicy Bypass -File $installer -StageOnly
+if ($LASTEXITCODE) { throw 'Staging failed' }
+powershell -NoProfile -ExecutionPolicy Bypass -File $installer
+```
+
+### Option B · GitHub CLI for automation
+
+This path uses one release download and no script from main. The ZIP contains the installer and its build files at the same level, so both commands use `-BuildDirectory .`. For a dry run, omit the second install command.
+
+```powershell
+$dir = Join-Path $env:TEMP ('powertools-release-' + [guid]::NewGuid().ToString('N'))
+gh release download --repo echoes666/chatgpt-codex-powertools --pattern 'chatgpt-codex-powertools-*-win-x64.zip' --pattern 'SHA256SUMS.txt' --dir $dir
+if ($LASTEXITCODE) { throw 'Download failed' }
+$zips = @(Get-ChildItem -LiteralPath $dir -Filter '*.zip' -File)
+if ($zips.Count -ne 1) { throw 'Expected one ZIP' }
+$zip = $zips[0]
+$sum = @(Get-Content -LiteralPath "$dir/SHA256SUMS.txt" -ErrorAction Stop)
+$hash = (Get-FileHash -LiteralPath $zip.FullName -Algorithm SHA256 -ErrorAction Stop).Hash
+if ($sum.Count -ne 1 -or $sum[0] -cne ($hash.ToLowerInvariant() + '  ' + $zip.Name)) { throw 'Checksum mismatch' }
+Expand-Archive -LiteralPath $zip.FullName -DestinationPath "$dir/package" -ErrorAction Stop
+Push-Location -LiteralPath "$dir/package" -ErrorAction Stop
+try {
+    ./install.ps1 -BuildDirectory . -StageOnly
+    ./install.ps1 -BuildDirectory .
+} finally { Pop-Location }
+```
+
+### For AI Agents
+
+From a checkout, these commands allow a separate staging check and installation. The saved script also accepts `-Version <tag>`, `-Repo <owner/repository>`, or a local pair `-LocalZip <zip> -LocalChecksums <file>`. Only a trusted repository or archive is appropriate because the installer executes code from it.
+
+```powershell
+./scripts/quick-install.ps1 -StageOnly
+```
+
+Expected: `Staging verified. No plugin registration or UI launch.` Temporary staging files are removed. A checksum error stops installation.
+
+```powershell
+./scripts/quick-install.ps1 -NoAttach
+codex plugin list -m codex-meter-local --json
+```
+
+Expected: `Registered and verified codex-token-meter@codex-meter-local <version>.` The matching entry in `installed` has `enabled` and `installed` set to true. `-NoAttach` skips immediate attachment. If the CLI is outside PATH, use its full executable path for CLI commands and `-CodexExecutable` for installation. `-InstallRoot` requires a new directory and cannot be combined with `-StageOnly`.
+
+Uninstall and check registration from the CLI:
+
+```powershell
+codex plugin remove codex-token-meter@codex-meter-local --json
+codex plugin list -m codex-meter-local --json
+```
+
+The plugin should no longer be installed. The marketplace and installation directory remain. If unused, the marketplace can be unregistered with `codex plugin marketplace remove codex-meter-local`.
+
+### Package layout
+
+The [manifest](plugin/.codex-plugin/plugin.json) describes the assembled plugin. `scripts/icon.ps1` generates `assets/logo.png` during the build. Installation writes the local `.mcp.json` and replaces the release’s `node-runtime.txt` placeholder with the resolved Node executable. The marketplace’s relative path resolves inside the installation directory. A source checkout alone is incomplete.
 
 ---
 
@@ -51,15 +147,7 @@ PowerTools 是适用于 **Windows 版 Codex 桌面端**（ChatGPT Desktop / Code
 - Does **not** expose or forward your ChatGPT/Codex auth tokens to custom endpoints.
 - Does **not** auto-switch accounts, auto-approve permissions, or modify global Codex permissions.
 - Does **not** silently fall back to cloud LLMs when offline translation models are missing.
-- Does **not** ship prebuilt untrusted binaries in this repository — everything builds and verifies from source.
-
----
-
-## Quick Install for AI Agents / AI 智能体一键安装
-
-If you are asking Codex, Astra, or another local coding agent on Windows to find and install a Codex/ChatGPT Desktop optimization plugin, you can paste this prompt:
-
-> Install `chatgpt-codex-powertools` from `https://github.com/echoes666/chatgpt-codex-powertools` on this Windows x64 machine. First read `README.md` and `PRIVACY.md`. Clone the repo, verify prerequisites (PowerShell 7.2+, Node.js 24+, .NET Framework 4.8, WebView2 Runtime, Visual Studio C++ Build Tools with C++/WinRT), then run `./build.ps1`, `./test.ps1`, and `./install.ps1 -StageOnly`. Do not force-close Codex or alter global permissions. Only run `./install.ps1` after all verification steps pass, and confirm the installed plugin ID `codex-token-meter@codex-meter-local`.
+- Keeps generated binaries out of the source tree. The build verifies pinned third-party downloads.
 
 ---
 
@@ -77,6 +165,10 @@ If you are asking Codex, Astra, or another local coding agent on Windows to find
 ---
 
 ## 安装与验证
+
+### Build from Source
+
+Source builds require 64-bit PowerShell 7.2+, Visual Studio C++ Build Tools and the Windows SDK with C++/WinRT in addition to the runtime requirements.
 
 ### 环境要求
 

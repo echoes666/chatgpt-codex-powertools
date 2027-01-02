@@ -415,7 +415,7 @@ async function rpc(cli,method,params,titleGuard=null){
     close(null,m.result);
    }
   });
-  send({id:1,method:'initialize',params:{clientInfo:{name:'powertools',title:'Powertools',version:'2.1.0'}}});
+  send({id:1,method:'initialize',params:{clientInfo:{name:'powertools',title:'Powertools',version:'2.1.1'}}});
  });
 }
 async function launch(uri){
@@ -440,7 +440,7 @@ async function dispatchHost({op,key='',selected=null,body='{}',cli=null,profile=
  if(!p||typeof p!=='object'||Array.isArray(p))throw Error('INVALID_DATA');
  if(isolated&&actions.has(op))throw Error('ISOLATED');
  switch(op){
-  case 'info':return {version:'2.1.0',node:process.versions.node,platform:process.platform};
+  case 'info':return {version:'2.1.1',node:process.versions.node,platform:process.platform};
   case 'localStatus':return {ready:languageReady()};
   case 'localTranslate':return translateVisible(p);
   case 'quotaOverview':{

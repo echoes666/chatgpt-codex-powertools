@@ -1,7 +1,7 @@
 {
   "name": "codex-meter-local",
   "interface": {
-    "displayName": "本机用量工具"
+    "displayName": "ChatGPT Codex PowerTools (Local)"
   },
   "plugins": [
     {

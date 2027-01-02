@@ -22,8 +22,8 @@ using Pt=System.Drawing.Point;
 using Timer=System.Windows.Forms.Timer;
 using Path=System.IO.Path;
 
-[assembly:System.Reflection.AssemblyVersion("2.1.0.0")]
-[assembly:System.Reflection.AssemblyFileVersion("2.1.0.0")]
+[assembly:System.Reflection.AssemblyVersion("2.1.1.0")]
+[assembly:System.Reflection.AssemblyFileVersion("2.1.1.0")]
 internal static class RuntimePath {
  public static readonly string Node=Resolve();
  static string Resolve(){
