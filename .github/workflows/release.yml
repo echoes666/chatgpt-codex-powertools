@@ -50,7 +50,7 @@ jobs:
           node-version: '24'
           package-manager-cache: false
       - run: pwsh ./build.ps1
-      - run: pwsh ./test.ps1
+      - run: pwsh ./test.ps1 -NoView
       - run: pwsh ./install.ps1 -StageOnly
       - name: Package release
         shell: pwsh

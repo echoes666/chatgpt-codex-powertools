@@ -19,7 +19,7 @@ jobs:
           node-version: '24'
           package-manager-cache: false
       - run: pwsh ./build.ps1
-      - run: pwsh ./test.ps1
+      - run: pwsh ./test.ps1 -NoView
       - run: pwsh ./install.ps1 -StageOnly
       - name: Stage with Windows PowerShell 5.1
         run: powershell.exe -NoProfile -File ./install.ps1 -StageOnly
