@@ -1,7 +1,7 @@
 #requires -Version 5.1
 [CmdletBinding()]
 param(
- [string]$BuildDirectory=(Join-Path $PSScriptRoot 'build'),
+ [string]$BuildDirectory,
  [string]$InstallRoot,
  [string]$CodexExecutable,
  [switch]$StageOnly,
@@ -9,6 +9,7 @@ param(
 )
 $ErrorActionPreference='Stop'
 if([Environment]::OSVersion.Platform -ne 'Win32NT'){throw 'Windows required.'}
+if(!$BuildDirectory){$BuildDirectory=Join-Path $PSScriptRoot 'build'}
 $base=(Resolve-Path -LiteralPath $BuildDirectory).Path
 $package=Join-Path $base 'plugin'
 if($StageOnly){
